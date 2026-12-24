@@ -9,6 +9,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+int check_connect4(int counter);
+
 static int create_map(void)
 {
     union bpf_attr attr = {
@@ -86,8 +88,9 @@ int main(int argc, char **argv)
     int pin = argc == 3 && !strcmp(argv[1], "pin");
     int read_map = argc == 3 && !strcmp(argv[1], "read");
     int write_map = argc == 4 && !strcmp(argv[1], "write");
-    if (argc != 1 && !pin && !read_map && !write_map) {
-        fputs("usage: bpf-check [pin PATH | read PATH | write PATH VALUE]\n", stderr);
+    int connect4 = argc == 3 && !strcmp(argv[1], "connect4");
+    if (argc != 1 && !pin && !read_map && !write_map && !connect4) {
+        fputs("usage: bpf-check [pin PATH | read PATH | write PATH VALUE | connect4 PATH]\n", stderr);
         return 2;
     }
 
@@ -105,6 +108,8 @@ int main(int argc, char **argv)
             perror("BPF_OBJ_PIN");
             status = 1;
         }
+    } else if (connect4) {
+        status = check_connect4(fd);
     } else if (!create) {
         status = access_value(fd, write_map ? argv[3] : NULL);
     }

@@ -30,6 +30,9 @@ fi
 test "$("$probe" read "$counter")" = 42
 echo "bpffs: pinned array reopened by another process, 0 -> 42"
 
+"$probe" connect4 "$counter"
+test "$("$probe" read "$counter")" = 43
+echo "bpffs: denied connections increased counter from 42 to 43"
 rm "$counter"
 if "$probe" read "$counter" 2>/dev/null; then
     echo "map still accessible after unlink" >&2

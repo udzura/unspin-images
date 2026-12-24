@@ -11,7 +11,12 @@
 
 どちらも同じ [検査プログラム](test/bpf.c) を vsock で送り、ゲストの root で 1 要素の BPF array map を作成する。配布版は `ENOSYS` を期待する。自前ビルドではさらに [ゲスト内のテスト](test/bpf-demo) を実行する。
 
-### プロセスをまたいで map を使う
+- macOS では Homebrew 版 unspin 0.2.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.0 を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
+- 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.2.0 の値](https://github.com/udzura/unspin/blob/v0.2.0/lib/unspin/images.rb) で検査する。
+- 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。外部ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。起動ログは `build/stock.log` と `build/ebpf.log`。
+- 通常の `unspin up` は引き続き配布版を使う。テストから既存プロジェクトや共有キャッシュへの書き込みは行わない。
+
+### ゲストで map を共有し、接続拒否を数える
 
 ゲスト内で bpffs をマウントし、`pin` で新しい map にパスを付ける。`read` と `write` は毎回 `BPF_OBJ_GET` で開き直し、キー 0 の符号なし 64 ビット値を読み書きする。引数なしの `/tmp/bpf-check` は従来どおり map の作成とクローズだけを確認する。
 
@@ -21,16 +26,23 @@ sudo /tmp/bpf-check pin /sys/fs/bpf/count
 sudo /tmp/bpf-check read /sys/fs/bpf/count      # 0
 sudo /tmp/bpf-check write /sys/fs/bpf/count 42
 sudo /tmp/bpf-check read /sys/fs/bpf/count      # 42
+sudo /tmp/bpf-check connect4 /sys/fs/bpf/count
+sudo /tmp/bpf-check read /sys/fs/bpf/count      # 43
 sudo rm /sys/fs/bpf/count
 sudo umount /sys/fs/bpf
 ```
 
-同じパスへの再登録は失敗し、既存の値は残る。pin を削除すると、そのパスでは取得できなくなる。
+[`connect4`](test/connect4.c) は、検査用の子プロセスだけを専用の cgroup v2 に入れ、ゲストの `127.0.0.1` に TCP 待ち受けを 2 つ用意する。ゲストにコンパイラや libbpf を入れずに試せるよう、`struct bpf_insn` で組み立てた命令列を `BPF_PROG_LOAD` に渡す。
 
-- macOS では Homebrew 版 unspin 0.2.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.0 を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
-- 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.2.0 の値](https://github.com/udzura/unspin/blob/v0.2.0/lib/unspin/images.rb) で検査する。
-- 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。起動ログは `build/stock.log` と `build/ebpf.log`。
-- 通常の `unspin up` は引き続き配布版を使う。テストから既存プロジェクトや共有キャッシュへの書き込みは行わない。
+| 操作 | 対象ポート | 別ポート |
+| --- | --- | --- |
+| アタッチ前 | 接続成功 | — |
+| `BPF_LINK_CREATE` で `cgroup/connect4` にアタッチ | `EPERM` で拒否し、map の値を 1 増加 | 接続成功 |
+| `BPF_LINK_DETACH` で解除 | 接続成功 | — |
+
+ポート番号は実行時に決まる。終了時に子 cgroup は削除される。ホストや他のゲストプロセスの通信には作用しない。
+
+同じパスへの再登録は失敗し、既存の値は残る。pin を削除すると、そのパスでは取得できなくなる。
 
 ## macOS からビルドする
 
