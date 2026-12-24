@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Build only the patched linker, against Ubuntu's LLVM 22.
+set -euo pipefail
+cd "$(dirname "$0")/../build/unkernel"
+src=$PWD/vendor/src/lld
+out=$PWD/vendor/build/lld
+bin=$PWD/vendor/toolchain/bin
+tag=$(sed -n 's/^LLVM_TAG=//p' kernel/build.sh)
+commit=$(sed -n 's/^LLVM_COMMIT=//p' kernel/build.sh)
+patches=(kernel/patches/llvm/*.patch)
+digest=$(cat "${patches[@]}" | sha256sum | cut -d' ' -f1)
+if [[ -x $bin/wasm-ld && $(cat "$bin/.llvm-patches" 2>/dev/null) == "$digest" ]]; then
+  exit 0
+fi
+if [[ ! -d $src ]]; then
+  git clone --depth 1 --filter=blob:none --sparse --branch "$tag" https://github.com/llvm/llvm-project.git "$src"
+fi
+[[ $(git -C "$src" rev-parse HEAD) == "$commit" ]] || { echo "Unexpected LLVM revision" >&2; exit 1; }
+git -C "$src" sparse-checkout set lld cmake llvm/cmake libunwind/include
+# Later patches change lines from earlier patches. Apply the series once,
+# even if the compile that follows needs to be retried.
+if [[ ! -f $src/.git/unspin-patches ]]; then
+  git -C "$src" apply "${patches[@]/#/$PWD/}"
+  echo "$digest" > "$src/.git/unspin-patches"
+fi
+[[ $(cat "$src/.git/unspin-patches") == "$digest" ]] || { echo "Stale LLD patch set" >&2; exit 1; }
+cmake -G Ninja -S "$src/lld" -B "$out" -DLLVM_DIR="$(llvm-config --cmakedir)" \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLLVM_INCLUDE_TESTS=OFF \
+  -DCMAKE_BUILD_TYPE=Release -DLLVM_LINK_LLVM_DYLIB=ON -DLLVM_USE_LINKER=lld
+ninja -C "$out" -j"${JOBS:-6}" lld
+mkdir -p "$bin"
+for tool in clang llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-ranlib llvm-readelf llvm-strip; do
+  ln -sfn "$(command -v "$tool")" "$bin/$tool"
+done
+ln -sfn "$out/bin/lld" "$bin/wasm-ld"
+"$bin/wasm-ld" --version
+echo "$digest" > "$bin/.llvm-patches"

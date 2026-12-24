@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source script/images.sh
+check_sha256 "$ALPINE_SHA256" "$images/alpine.erofs"
+if [[ -z ${UNSPIN_VM_BIN:-} ]]; then
+  UNSPIN_VM_BIN="$(brew --prefix unspin)/libexec/bin/unspin-vm"
+fi
+export SPINEL_WORKERS=2 WARDITE_MIR_WORKERS=1 SPINEL_GC_HEADROOM_KB=65536
+case "${1:-}" in
+  --stock)
+    check_sha256 "$KERNEL_SHA256" "$images/unkernel.wasm"
+    kernel=$images/unkernel.wasm
+    expect=38
+    ;;
+  "")
+    (cd dist && shasum -a 256 -c SHA256SUMS)
+    kernel=dist/unkernel.wasm
+    expect=0
+    ;;
+  *) echo "usage: script/smoke [--stock]" >&2; exit 1 ;;
+esac
+mkdir -p build
+exec ruby test/boot.rb "$UNSPIN_VM_BIN" "$kernel" "$images/alpine.erofs" "$expect"

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $(uname -s) == Linux ]] || { echo "Run this in Linux (see README.md)" >&2; exit 1; }
+export PATH="/usr/lib/llvm-22/bin:$PATH"
+export JOBS=${JOBS:-6} KW_SMP=0
+script/source
+script/prepare-linux
+script/build-lld
+ZIG=$(script/zig)
+export ZIG
+build/unkernel/kernel/build.sh kernel
+out=build/unkernel/vendor/build/kernel
+while IFS= read -r option; do
+  [[ -n $option ]] || continue
+  grep -Fx -- "$option" "$out/.config" || { echo "Kconfig dropped $option" >&2; exit 1; }
+done < kernel/ebpf.config
+mkdir -p dist
+cp "$out/.config" dist/kernel.config
+cp "$out/vmlinux32.wasm" dist/
+"$ZIG" cc -target aarch64-linux-musl -mcpu=generic -static -Os -s test/bpf.c -o dist/bpf-check

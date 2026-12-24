@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+src=$PWD/build/unkernel
+tree=$src/vendor/src/linux-wasm-kernel
+base=$(sed -n 's/^LINUX_BASE=//p' "$src/kernel/build.sh")
+series=$src/kernel/patches/linux
+if [[ ! -d $tree/.git ]]; then
+  git init -q "$tree"
+  git -C "$tree" remote add origin "${LINUX_REPO:-https://github.com/gregkh/linux.git}"
+fi
+if ! git -C "$tree" rev-parse --verify -q kw-arm64-user >/dev/null; then
+  git -C "$tree" fetch --depth 1 origin "$base"
+  git -C "$tree" switch --detach "$base"
+  mapfile -t patches < "$series/series"
+  git -C "$tree" -c user.name=unspin-images -c user.email=builder@localhost am "${patches[@]/#/$series/}"
+  git -C "$tree" switch -c kw-arm64-user
+fi
+git -C "$tree" merge-base --is-ancestor "$base" HEAD
+# Merge into the generated source tree before unkernel computes its build ID.
+config=arch/wasm/configs/kw_defconfig
+git -C "$tree" show "HEAD:$config" > build/kw_defconfig
+"$tree/scripts/kconfig/merge_config.sh" -m -O "$PWD/build" build/kw_defconfig kernel/ebpf.config
+if ! cmp -s build/.config "$tree/$config"; then
+  cp build/.config "$tree/$config"
+fi

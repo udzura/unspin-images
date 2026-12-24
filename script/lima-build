@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# No shared host mounts. Keep the case-sensitive Linux sources in the VM.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+vm=unspin-images
+run_in_builder() {
+  limactl shell --workdir=/tmp "$vm" bash -c "cd ~/unspin-images && $1"
+}
+limactl shell --workdir=/tmp "$vm" bash -c 'mkdir -p ~/unspin-images'
+COPYFILE_DISABLE=1 tar --format=ustar -cf - kernel script test | run_in_builder 'tar -xf -'
+if [[ ${1:-} == --setup ]]; then
+  run_in_builder 'script/linux-deps'
+fi
+run_in_builder 'script/build-kernel'
+mkdir -p dist
+run_in_builder 'tar -C dist -cf - vmlinux32.wasm kernel.config bpf-check' | tar -xf - -C dist
+script/bundle

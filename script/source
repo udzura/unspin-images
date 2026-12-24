@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source kernel/upstream.env
+if [[ ! -d build/unkernel ]]; then
+  git clone --depth 1 --branch "$UNKERNEL_TAG" https://github.com/pithings/unkernel.git build/unkernel
+fi
+if [[ $(git -C build/unkernel rev-parse HEAD) != "$UNKERNEL_COMMIT" ]]; then
+  echo "Unexpected unkernel revision in build/unkernel (expected $UNKERNEL_COMMIT)" >&2
+  exit 1
+fi

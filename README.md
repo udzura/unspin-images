@@ -1,0 +1,60 @@
+# unspin-images
+
+[unspin 0.2.0](https://github.com/udzura/unspin/releases/tag/v0.2.0) 用に eBPF を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
+
+## ビルド済みのカーネルを試す
+
+```sh
+./script/smoke --stock
+./script/smoke
+```
+
+どちらも同じ検査プログラムを vsock で送り、ゲストの root で 1 要素の BPF array map を作成する。配布版は `ENOSYS`、自前ビルドはファイル記述子の取得とクローズを期待する。BPF プログラムのロードやアタッチは行わない。
+
+- macOS では Homebrew 版 unspin 0.2.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.0 を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
+- 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.2.0 の値](https://github.com/udzura/unspin/blob/v0.2.0/lib/unspin/images.rb) で検査する。
+- 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。起動ログは `build/stock.log` と `build/ebpf.log`。
+- 通常の `unspin up` は引き続き配布版を使う。テストから既存プロジェクトや共有キャッシュへの書き込みは行わない。
+
+## macOS からビルドする
+
+Linux のソースツリーはファイル名の大文字小文字を区別する必要があるため、Lima の Ubuntu VM 内に置く。ホスト側では Lima、Git、Node.js 26 と配布版のイメージを使用する。初回は次の手順で専用 VM を作成する。
+
+```sh
+limactl start --name=unspin-images --tty=false --plain --cpus=6 --memory=10 --disk=45 template:ubuntu-26.04
+./script/lima-build --setup
+limactl stop unspin-images
+```
+
+2 回目以降は Linux のソースとビルド済みのツールを再利用できる。
+
+```sh
+limactl start unspin-images
+./script/lima-build
+limactl stop unspin-images
+./script/smoke
+```
+
+`--setup` は専用 VM 内で apt の依存パッケージをインストールする。Lima での作業場所はゲストの `~/unspin-images`。ホストのホームは共有しない。Linux で直接ビルドする場合は Ubuntu 26.04 で `./script/linux-deps`、`./script/build-kernel`、`./script/bundle` の順に実行する。最後の工程では Node.js 26 と配布版イメージが必要。
+
+## カーネルと成果物
+
+- [unkernel の固定リビジョン](https://github.com/pithings/unkernel/tree/8c60aa603a3e57e385b2abc7217702faf9a6cf81) の Linux 7.3.8 とパッチ一式を使用する。上流の `kw_defconfig` に [kernel/ebpf.config](kernel/ebpf.config) を重ね、ビルド後にも全項目が反映されたことを検査する。非特権ユーザーの BPF はデフォルトで無効にする。
+- Ubuntu の LLVM 22 を使い、上流のパッチを当てた LLD を単独でビルドする。kwemu は Zig 0.16.0 でコンパイルし、上流の `kernel/build.sh kernel` で Wasm を生成する。
+- `dist/vmlinux32.wasm` に配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
+- 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
+
+## 起動確認の記録（2026-12-24）
+
+Apple Silicon、macOS 27.2.1、unspin 0.2.0 同梱の Spinel 版 VM（Wardite 1.5.0、wardite-unkernel 0.4.0）。Linux 7.3.8+ と Alpine 3.24.4 を使用した。
+
+| カーネル | ビルド ID | root での BPF_MAP_CREATE | 電源オフ |
+| --- | --- | --- | --- |
+| 配布版 | `bdb9ff8723eb` | `ENOSYS` | exit 0 |
+| eBPF 版 | `e0aa339853bf` | 成功 | exit 0 |
+
+eBPF 版は Ubuntu 26.04 arm64 の LLVM 22.1.2、上流指定の 22.1.8 の LLD ソースとパッチ、Binaryen 133 でビルドした。生成した `unkernel.wasm` は 12,014,024 バイト。同じ作業ツリーからの再ビルドでカーネルの SHA-256 が一致した。
+
+```text
+8a8c2bb10705466b5340f0756e5ad7ddde215cfcf0fd63c30f5a37b177297fcd  unkernel.wasm
+```
