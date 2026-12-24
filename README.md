@@ -13,12 +13,30 @@
 
 - macOS では Homebrew 版 unspin 0.2.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.0 を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
 - 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.2.0 の値](https://github.com/udzura/unspin/blob/v0.2.0/lib/unspin/images.rb) で検査する。
-- 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。外部ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。起動ログは `build/stock.log` と `build/ebpf.log`。
+- 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。外部ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。自動テストの起動ログは `build/stock.log` と `build/ebpf.log`。
 - 通常の `unspin up` は引き続き配布版を使う。テストから既存プロジェクトや共有キャッシュへの書き込みは行わない。
+
+### 対話モードで試す
+
+ホストのターミナルで次を実行する。
+
+```sh
+./script/smoke --console
+```
+
+Alpine のプロンプトが出たら、ゲスト内で次を実行する。
+
+```sh
+sudo /tmp/bpf-demo
+```
+
+初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否すると、カウンターは `43` になる。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
+
+**Ctrl+]** で一時 VM を停止し、ホストに戻る。ゲスト内の変更は残らない。配布版と比較する場合は `./script/smoke --stock --console` で起動し、`sudo /tmp/bpf-check` を実行する。配布版には `/tmp/bpf-demo` を転送しない。
 
 ### ゲストで map を共有し、接続拒否を数える
 
-ゲスト内で bpffs をマウントし、`pin` で新しい map にパスを付ける。`read` と `write` は毎回 `BPF_OBJ_GET` で開き直し、キー 0 の符号なし 64 ビット値を読み書きする。引数なしの `/tmp/bpf-check` は従来どおり map の作成とクローズだけを確認する。
+手順を個別に試すには、eBPF 版のゲスト内で bpffs をマウントし、`pin` で新しい map にパスを付ける。`read` と `write` は毎回 `BPF_OBJ_GET` で開き直し、キー 0 の符号なし 64 ビット値を読み書きする。引数なしの `/tmp/bpf-check` は従来どおり map の作成とクローズだけを確認する。
 
 ```sh
 sudo mount -t bpf bpf /sys/fs/bpf
