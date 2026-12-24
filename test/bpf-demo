@@ -1,0 +1,38 @@
+#!/bin/sh
+# Run inside the disposable Alpine guest. Each invocation opens its own fd.
+set -eu
+probe=/tmp/bpf-check
+mounted=0
+dir=
+cleanup() {
+    if [ -n "$dir" ]; then
+        rm -f "$dir/count"
+        rmdir "$dir"
+    fi
+    if [ "$mounted" = 1 ]; then umount /sys/fs/bpf; fi
+}
+trap cleanup EXIT
+if ! mountpoint -q /sys/fs/bpf; then
+    mount -t bpf bpf /sys/fs/bpf
+    mounted=1
+fi
+grep ' /sys/fs/bpf bpf ' /proc/mounts
+dir=$(mktemp -d /sys/fs/bpf/unspin-XXXXXX)
+counter=$dir/count
+"$probe" pin "$counter"
+test "$("$probe" read "$counter")" = 0
+"$probe" write "$counter" 42
+test "$("$probe" read "$counter")" = 42
+if "$probe" pin "$counter" 2>/dev/null; then
+    echo "unexpectedly replaced a pinned map" >&2
+    exit 1
+fi
+test "$("$probe" read "$counter")" = 42
+echo "bpffs: pinned array reopened by another process, 0 -> 42"
+
+rm "$counter"
+if "$probe" read "$counter" 2>/dev/null; then
+    echo "map still accessible after unlink" >&2
+    exit 1
+fi
+echo "bpffs: pin removed"
