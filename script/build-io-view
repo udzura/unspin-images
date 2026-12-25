@@ -1,36 +1,3 @@
 #!/usr/bin/env bash
-# Generate C on the host and build the matching Spinel runtime for Alpine.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-host=${SPINEL_DIR:-../../matz/spinel}
-rev=$(git -C "$host" rev-parse HEAD)
-compiler=$host/bin/spinel
-if [[ ! -x $compiler || $("$compiler" --version) != *"${rev:0:9}"* ]]; then
-  echo "Set SPINEL_DIR to a Spinel checkout with bin/spinel built at HEAD" >&2
-  exit 1
-fi
-
-# The Spinel Makefile calls ruby by name when generating runtime headers.
-if [[ -n ${RUBY:-} ]]; then
-  export PATH="$(dirname "$(command -v "$RUBY")"):$PATH"
-elif ! ruby -rprism -e '' 2>/dev/null && command -v brew >/dev/null; then
-  export PATH="$(brew --prefix ruby)/bin:$PATH"
-fi
-ruby -rprism -e '' || { echo "Building io-view requires Ruby with Prism" >&2; exit 1; }
-
-mkdir -p build
-work=$(mktemp -d "$PWD/build/io-view.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-export ZIG_GLOBAL_CACHE_DIR=$work/zig-global ZIG_LOCAL_CACHE_DIR=$work/zig-local
-target=aarch64-linux-musl
-git -C "$host" archive "$rev" | tar -xf - -C "$work"
-"$compiler" -c examples/io-view.rb -o "$work/io-view.c"
-make -s -C "$work" -j"${JOBS:-2}" NO_CCACHE=1 CC="zig cc -target $target -mcpu=generic" \
-  AR_DET=zig lib/libspinel_rt.a
-zig cc -target "$target" -mcpu=generic -static -O2 -s -ffp-contract=off \
-  -Wno-comment -Wno-unused-value \
-  -ffunction-sections -fdata-sections -Wl,--gc-sections -DSP_INT_OVERFLOW_MODE_RAISE \
-  -I"$work/lib" -I"$work/lib/regexp" "$work/io-view.c" "$work/lib/libspinel_rt.a" \
-  -lm -o "$work/io-view"
-mv "$work/io-view" build/io-view
-echo "Built build/io-view with Spinel $rev"
+exec "$(dirname "$0")/build-guest" io-view
