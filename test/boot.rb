@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "json"
 require "socket"
 require "tmpdir"
 package = ENV.fetch("WARDITE_UNKERNEL_DIR") do
@@ -64,6 +65,20 @@ Dir.mktmpdir("verify-", "build") do |dir|
   Wardite::Unkernel.boot(host_command: [binary, wmir, alpine], log: log, data: disk, console_io: serial,
                          timeout: 180) do |vm|
     serial&.close
+    if mode == "agent"
+      upload(vm, "build/unspin-agent", "/tmp/unspin-agent")
+      samples = 2.times.map do
+        result = vm.exec("/tmp/unspin-agent", "stats", user: "user")
+        check(result)
+        row = JSON.parse(result.stdout)
+        abort "Invalid guest sample" unless row["version"] == 1 && row["interfaces"] == 0 &&
+          row.fetch("processes").positive? && row.fetch("memory_total_bytes") >= row.fetch("memory_available_bytes") &&
+          row.fetch("cpu_total_ticks") >= row.fetch("cpu_busy_ticks") && row.fetch("block_read_bytes").positive?
+        row
+      end
+      abort "Guest clock did not advance" unless samples.last.fetch("time_ns") > samples.first.fetch("time_ns")
+      next
+    end
     if io
       upload(vm, "dist/io-check", "/tmp/io-check")
       upload(vm, "test/io-demo", "/tmp/io-demo")

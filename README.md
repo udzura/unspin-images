@@ -2,6 +2,19 @@
 
 [unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF と static Tracepoint を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
 
+## 配布版の Alpine で unspin-agent を試す
+
+[unspin-agent](agent/README.md) は Spinel でコンパイルした AArch64 Linux 用のプログラム。一般ユーザーで `unspin-agent stats` を実行すると、ゲストの CPU、メモリ、プロセス数、通信量、ブロック I/O を JSON で 1 回出力する。カーネルの変更やネットワークは不要。
+
+[VM とイメージ](#ビルド済みのカーネルを試す)、Ruby と Prism、Zig、[Spinel](https://github.com/matz/spinel/tree/2fd3bb6c2de760604359e48ec71d78b7be4b95f2) を用意する。検証時は unspin 0.3.0 と同じリビジョンを使用した。ビルド済みの Spinel があれば、`SPINEL_DIR` に同じリビジョンの Git ソースツリー、`SPINEL_BIN` にコンパイラのパスを指定できる。既定値は `../../matz/spinel` とその中の `bin/spinel`。
+
+```sh
+./script/build-guest unspin-agent
+./script/smoke --stock --agent
+```
+
+テストは一時 VM に `build/unspin-agent` を転送し、2 回分の JSON を検証して停止する。自前のカーネルでも試す場合は `./script/smoke --agent` を使う。
+
 ## static Tracepoint で I/O を計測する
 
 ビルド済みの `dist/unkernel.wasm` を使い、ゲスト内で [Ruby の棒グラフ](examples/io-view.rb) を表示する。初めて環境を用意する場合は下の「ビルドの準備」と「macOS からビルドする」を先に参照。以前のイメージを使っている場合は、[カーネルを再ビルド](#macos-からビルドする)してから新しい VM を起動する。

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 variant=ebpf
 mode=smoke
 usage() {
-  echo "usage: script/smoke [--stock | --io] [--console]" >&2
+  echo "usage: script/smoke [--stock | --io] [--console | --agent]" >&2
   exit 2
 }
 for flag in "$@"; do
@@ -13,10 +13,14 @@ for flag in "$@"; do
       [[ $variant == ebpf ]] || usage
       variant=${flag#--}
       ;;
-    --console) mode=console ;;
+    --console|--agent)
+      [[ $mode == smoke ]] || usage
+      mode=${flag#--}
+      ;;
     *) usage ;;
   esac
 done
+if [[ $mode == agent && $variant == io ]]; then usage; fi
 if [[ $mode == console && ( ! -t 0 || ! -t 1 ) ]]; then
   echo "--console requires an interactive terminal" >&2
   exit 2
@@ -34,11 +38,16 @@ else
   (cd dist && shasum -a 256 -c SHA256SUMS)
   kernel=dist/unkernel.wasm
 fi
-if [[ $variant == io ]]; then
+if [[ $mode == agent ]]; then
+  if [[ ! -x build/unspin-agent || agent/stats.rb -nt build/unspin-agent ||
+        agent/unspin-agent.rb -nt build/unspin-agent || script/build-guest -nt build/unspin-agent ]]; then
+    ./script/build-guest unspin-agent
+  fi
+elif [[ $variant == io ]]; then
   [[ -f dist/io-check ]] && grep -qx CONFIG_TRACEPOINTS=y dist/kernel.config &&
     grep -qx CONFIG_UNSPIN_IO=y dist/kernel.config ||
     { echo 'Rebuild with ./script/lima-build for /dev/unspin-io' >&2; exit 1; }
-  if [[ ! -x build/io-view || examples/io-view.rb -nt build/io-view || script/build-io-view -nt build/io-view ]]; then
+  if [[ ! -x build/io-view || examples/io-view.rb -nt build/io-view || script/build-guest -nt build/io-view ]]; then
     ./script/build-io-view
   fi
 fi

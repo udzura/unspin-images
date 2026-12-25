@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Generate C on the host and build the matching Spinel runtime for Alpine.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+name=${1:-}
+case "$name" in
+  io-view) source_file=examples/io-view.rb ;;
+  unspin-agent) source_file=agent/unspin-agent.rb ;;
+  *) echo "usage: script/build-guest io-view|unspin-agent" >&2; exit 2 ;;
+esac
+host=${SPINEL_DIR:-../../matz/spinel}
+rev=$(git -C "$host" rev-parse HEAD)
+compiler=${SPINEL_BIN:-$host/bin/spinel}
+# A shallow Spinel checkout can report a shorter Git abbreviation.
+if [[ ! -x $compiler || ! $("$compiler" --version) =~ \(([[:xdigit:]]{7,40})\) ||
+      $rev != "${BASH_REMATCH[1]}"* ]]; then
+  echo "Use SPINEL_DIR and a matching compiler (SPINEL_BIN or bin/spinel)" >&2
+  exit 1
+fi
+
+# The Spinel Makefile calls ruby by name when generating runtime headers.
+if [[ -n ${RUBY:-} ]]; then
+  export PATH="$(dirname "$(command -v "$RUBY")"):$PATH"
+elif ! ruby -rprism -e '' 2>/dev/null && command -v brew >/dev/null; then
+  export PATH="$(brew --prefix ruby)/bin:$PATH"
+fi
+ruby -rprism -e '' || { echo "Building $name requires Ruby with Prism" >&2; exit 1; }
+
+# On Linux, reuse the pinned cross compiler from the kernel build.
+if ! command -v zig >/dev/null; then
+  [[ $(uname -s) == Linux ]] || { echo "Install Zig to build $name" >&2; exit 1; }
+  zig_bin=$(script/zig)
+  export PATH="$(dirname "$zig_bin"):$PATH"
+fi
+mkdir -p build
+work=$(mktemp -d "$PWD/build/$name.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+export ZIG_GLOBAL_CACHE_DIR=$work/zig-global ZIG_LOCAL_CACHE_DIR=$work/zig-local
+target=aarch64-linux-musl
+git -C "$host" archive "$rev" | tar -xf - -C "$work"
+"$compiler" -c "$source_file" -o "$work/main.c"
+sources=("$work/main.c")
+if [[ $name == unspin-agent ]]; then
+  sources+=("$work/packages/json/sp_json.c")
+fi
+make -s -C "$work" -j"${JOBS:-2}" NO_CCACHE=1 CC="zig cc -target $target -mcpu=generic" \
+  AR_DET=zig lib/libspinel_rt.a
+zig cc -target "$target" -mcpu=generic -static -O2 -s -ffp-contract=off \
+  -Wno-comment -Wno-unused-value \
+  -ffunction-sections -fdata-sections -Wl,--gc-sections -DSP_INT_OVERFLOW_MODE_RAISE \
+  -I"$work/lib" -I"$work/lib/regexp" "${sources[@]}" "$work/lib/libspinel_rt.a" \
+  -lm -o "$work/$name"
+mv "$work/$name" "build/$name"
+echo "Built build/$name with Spinel $rev"
