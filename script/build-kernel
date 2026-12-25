@@ -18,4 +18,6 @@ done < kernel/ebpf.config
 mkdir -p dist
 cp "$out/.config" dist/kernel.config
 cp "$out/vmlinux32.wasm" dist/
-"$ZIG" cc -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s test/bpf.c test/connect4.c -o dist/bpf-check
+guest_cc=("$ZIG" cc -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s)
+"${guest_cc[@]}" test/bpf.c test/connect4.c -o dist/bpf-check
+"${guest_cc[@]}" test/io-check.c -o dist/io-check

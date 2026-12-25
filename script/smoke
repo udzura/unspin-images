@@ -35,7 +35,8 @@ else
   kernel=dist/unkernel.wasm
 fi
 if [[ $variant == io ]]; then
-  grep -qx CONFIG_TRACEPOINTS=y dist/kernel.config && grep -qx CONFIG_UNSPIN_IO=y dist/kernel.config ||
+  [[ -f dist/io-check ]] && grep -qx CONFIG_TRACEPOINTS=y dist/kernel.config &&
+    grep -qx CONFIG_UNSPIN_IO=y dist/kernel.config ||
     { echo 'Rebuild with ./script/lima-build for /dev/unspin-io' >&2; exit 1; }
   if [[ ! -x build/io-view || examples/io-view.rb -nt build/io-view || script/build-io-view -nt build/io-view ]]; then
     ./script/build-io-view

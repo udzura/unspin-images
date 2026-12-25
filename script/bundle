@@ -5,4 +5,4 @@ script/source
 source script/images.sh
 check_sha256 "$KERNEL_SHA256" "$images/unkernel.wasm"
 node script/bundle.mjs "$images/unkernel.wasm"
-(cd dist && shasum -a 256 unkernel.wasm kernel.config bpf-check > SHA256SUMS)
+(cd dist && shasum -a 256 unkernel.wasm kernel.config bpf-check io-check > SHA256SUMS)

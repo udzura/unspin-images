@@ -4,21 +4,48 @@
 
 ## static Tracepoint で I/O を計測する
 
-ビルド済みの `dist/unkernel.wasm` を使い、ゲスト内で [Ruby の棒グラフ](examples/io-view.rb) を表示する。初めて環境を用意する場合は下の「ビルドの準備」と「macOS からビルドする」を先に参照。
+ビルド済みの `dist/unkernel.wasm` を使い、ゲスト内で [Ruby の棒グラフ](examples/io-view.rb) を表示する。初めて環境を用意する場合は下の「ビルドの準備」と「macOS からビルドする」を先に参照。以前のイメージを使っている場合は、[カーネルを再ビルド](#macos-からビルドする)してから新しい VM を起動する。
 
 ```sh
 ./script/smoke --io
 ```
 
-[デモ](test/io-demo) が 256 KiB の転送を 4 種類実行する。続けてゲスト全体を 1 秒間計測する。デバイスのアクセス権、転送量の下限、エラー数、グラフの表示を確認し、VM が停止して `PASS` になれば成功。起動ログは `build/io.log`。`--io` のときだけ一時的な ext4 ディスクを `/data` にマウントし、停止後にディスクごと破棄する。通常の `unspin up` には影響しない。
+[C テスト](test/io-check.c) が同じ FD での累積値と EOF を確認し、[デモ](test/io-demo) が 256 KiB の転送を 4 種類実行する。最後に 1 秒間の集計と、3 区間のうち 2 区間目だけに負荷をかける差分表示を検証する。VM が停止して `PASS` になれば成功。起動ログは `build/io.log`。`--io` のときだけ一時的な ext4 ディスクを `/data` にマウントし、停止後にディスクごと破棄する。通常の `unspin up` には影響しない。
 
 ### 自分で計測する
 
 ホストで `./script/smoke --io --console` を実行する。Alpine のプロンプトが出たら、次のコマンドを試せる。終了は **Ctrl+]**。
 
 ```sh
-sudo /tmp/io-demo       # 4 種類の転送を比較
-sudo /tmp/io-view 3     # この先 3 秒間を計測（1〜60 秒、既定 1 秒）
+sudo /tmp/io-demo             # 4 種類の転送を比較
+sudo /tmp/io-view 3           # 3 秒間の合計を 1 回表示（1〜60 秒、既定 1 秒）
+sudo /tmp/io-view --watch 3   # 1 秒ごとの差分を 3 回表示
+sudo /tmp/io-view --watch     # Ctrl+C で止めるまで毎秒表示
+```
+
+`--watch` は 1 回だけデバイスを開き、毎秒、直前の累積値との差を表示する。最初の区間は open 時点のゼロから始まる。次は 2 区間目に 1 MiB を転送する例。手元では `read(2)` と `write(2)` がともに 0 → 1,048,576 → 0 → 0 B になった。
+
+```sh
+sudo sh -c '
+  (sleep 1.4; dd if=/dev/zero of=/dev/null bs=4096 count=256 status=none) &
+  /tmp/io-view --watch 4
+  wait
+'
+```
+
+### 同じ FD から累積値を取得する
+
+[組み込みの C ドライバ](kernel/patches/0002-unspin-io.patch) は root 専用の `/dev/unspin-io` を開くたびに独立した計測を開始する。通常の `read` で 1 回分を読み切ると EOF になる。次の計測時に `lseek(fd, 0, SEEK_SET)`（Ruby の `io.rewind`）で先頭に戻すと、同じ FD から open 以来の累積値を再取得できる。カウンタはリセットされず、最後の参照を閉じたときにコールバックを解除する。
+
+`io-view --watch` は `pread(2)` で毎回オフセット 0 を指定する。ファイル位置を変えずに読めて、計測用の読み込みが次の区間の `read(2)` に入らない。Ruby で生の値を 3 回読む例を示す。
+
+```ruby
+File.open("/dev/unspin-io", "r") do |io|
+  3.times do
+    sleep 1
+    puts io.pread(4096, 0)
+  end
+end
 ```
 
 任意のコマンドを挟む場合は、先にデバイスを開き、コマンドが終わってから同じファイル記述子を読む。次の例では 1 MiB を転送する。最後の行を `cat <&3` に変えると生のカウンタが見られる。
@@ -33,13 +60,13 @@ sudo sh -c '
 
 ### グラフの読み方
 
-[組み込みの C ドライバ](kernel/patches/0002-unspin-io.patch) は root 専用の `/dev/unspin-io` を開くたびに計測を開始する。最初の読み出しで値を返し、そのファイル記述子の最後の参照を閉じるとコールバックを解除する。棒の長さはグラフごとに最大値を基準にする。右端は計測区間の合計バイト数。
+棒の長さはグラフごとに最大値を基準にする。右端はその区間の合計バイト数。`--watch` ではブロックエラー件数も区間ごとの差分を表示する。
 
 - `sys_exit` では成功した `read(2)` と `write(2)` の戻り値を加算する。端末やパイプ、ソケットも含む。`readv` や `mmap` は対象外。
 - `block_rq_complete` では読み書きの完了バイト数を部分完了ごとに加算する。エラー通知は件数で表示する。
 - どちらもゲスト全体が対象。他のプロセスやファイルシステムの処理も入り、ホストの物理ディスクの転送量とは異なる。
 
-Linux 7.3.8+（`5173eb481e15`）、Alpine 3.24.4、unspin 0.3.0 での実測例。全区間でブロックエラーは 0 件だった。
+Linux 7.3.8+（`e00b3e2c4c17`）、Alpine 3.24.4、unspin 0.3.0 での実測例。全区間でブロックエラーは 0 件だった。
 
 | 転送 | read(2) | write(2) | ブロック読み込み | ブロック書き込み |
 | --- | ---: | ---: | ---: | ---: |
@@ -153,12 +180,12 @@ limactl stop unspin-images
 - [unkernel の固定リビジョン](https://github.com/pithings/unkernel/tree/8c60aa603a3e57e385b2abc7217702faf9a6cf81) の Linux 7.3.8 とパッチ一式を使用する。上流の `kw_defconfig` に [kernel/ebpf.config](kernel/ebpf.config) を重ね、ビルド後にも全項目が反映されたことを検査する。非特権ユーザーの BPF はデフォルトで無効にする。
 - Ubuntu の LLVM 22 を使い、上流のパッチを当てた LLD を単独でビルドする。kwemu は Zig 0.16.0 でコンパイルし、上流の `kernel/build.sh kernel` で Wasm を生成する。
 - `dist/vmlinux32.wasm` に配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
-- 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
+- 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-Tracepoint と I/O ドライバを含む Wasm は 12,264,603 バイト。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
+Tracepoint と I/O ドライバを含む Wasm は 12,264,595 バイト。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
 
 ```text
-544b16512b5a095e0279b1566ec6415629bfe752633eaef0f27bca4acea55cd5  unkernel.wasm
+fcb919e4567564b35c016ff2cd1c6e4977042059a073a814e6f672d508a0daf3  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）

@@ -24,6 +24,23 @@ def check_charts(result, count)
   abort "Missing chart or block errors" unless result.stdout.scan(/^  block errors +0\r?$/).size == count
 end
 
+def check_watch(vm)
+  # Trigger a single write as soon as the first interval is printed. No sleep
+  # race against guest startup. The last interval must not include it again.
+  result = vm.exec("/bin/sh", "-ec", <<~'SH', user: "0")
+    set -o pipefail
+    /tmp/io-view --watch 3 | {
+      IFS= read -r header
+      printf '%s\n' "$header"
+      dd if=/dev/zero of=/dev/null bs=262144 count=1 status=none
+      cat
+    }
+  SH
+  check_charts(result, 3)
+  writes = result.stdout.scan(/^  write\(2\) +\|[# ]+\| +(\d+) B/).flatten.map(&:to_i)
+  abort "Expected one 256 KiB spike, got #{writes.inspect}" unless writes[1] >= 262144 && writes[2] < 262144
+end
+
 def upload(vm, path, dest)
   check(vm.exec("/bin/sh", "-ec", 'cat > "$1" && chmod 755 "$1"', "upload", dest,
                 user: "0", stdin: File.binread(path)))
@@ -48,6 +65,7 @@ Dir.mktmpdir("verify-", "build") do |dir|
                          timeout: 180) do |vm|
     serial&.close
     if io
+      upload(vm, "dist/io-check", "/tmp/io-check")
       upload(vm, "test/io-demo", "/tmp/io-demo")
       upload(vm, "build/io-view", "/tmp/io-view")
     else
@@ -61,9 +79,11 @@ Dir.mktmpdir("verify-", "build") do |dir|
 
     if io
       check(vm.exec("/bin/sh", "-ec", 'test -c /dev/unspin-io && ! test -r /dev/unspin-io', user: "user"))
+      check(vm.exec("/tmp/io-check", user: "0"))
       check_charts(vm.exec("/tmp/io-demo", user: "0"), 4)
       puts "\nGuest I/O over 1 second"
       check_charts(vm.exec("/tmp/io-view", "1", user: "0"), 1)
+      check_watch(vm)
       next
     end
 
