@@ -42,6 +42,24 @@ def check_watch(vm)
   abort "Expected one 256 KiB spike, got #{writes.inspect}" unless writes[1] >= 262144 && writes[2] < 262144
 end
 
+def check_ports(vm)
+  # No network adapter is attached. Both wildcard and loopback binds still work.
+  check(vm.exec("/bin/sh", "-ec", <<~'SH', user: "user"))
+    nc -lk -p 18080 -e /bin/cat </dev/null >/dev/null 2>&1 &
+    nc -lk -s 127.0.0.1 -p 18081 -e /bin/cat </dev/null >/dev/null 2>&1 &
+  SH
+  expected = [{"address" => "0.0.0.0", "port" => 18080},
+              {"address" => "127.0.0.1", "port" => 18081}]
+  10.times do
+    result = vm.exec("/tmp/unspin-agent", "ports", user: "user")
+    check(result)
+    row = JSON.parse(result.stdout)
+    return if row["version"] == 1 && (expected - row.fetch("listeners")).empty?
+    sleep 0.1
+  end
+  abort "Missing TCP listeners"
+end
+
 def upload(vm, path, dest)
   check(vm.exec("/bin/sh", "-ec", 'cat > "$1" && chmod 755 "$1"', "upload", dest,
                 user: "0", stdin: File.binread(path)))
@@ -77,6 +95,7 @@ Dir.mktmpdir("verify-", "build") do |dir|
         row
       end
       abort "Guest clock did not advance" unless samples.last.fetch("time_ns") > samples.first.fetch("time_ns")
+      check_ports(vm)
       next
     end
     if io

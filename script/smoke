@@ -40,6 +40,7 @@ else
 fi
 if [[ $mode == agent ]]; then
   if [[ ! -x build/unspin-agent || agent/stats.rb -nt build/unspin-agent ||
+        agent/ports.rb -nt build/unspin-agent ||
         agent/unspin-agent.rb -nt build/unspin-agent || script/build-guest -nt build/unspin-agent ]]; then
     ./script/build-guest unspin-agent
   fi
