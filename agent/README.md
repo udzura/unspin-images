@@ -22,3 +22,20 @@ only loopback was visible. A missing MemAvailable omits that field.
 Consumers should report unavailable metrics separately from measured zeros.
 
 Run `ruby test/agent.rb` from the repository root for the procfs fixtures.
+
+## TCP listeners
+
+`unspin-agent ports` reads `/proc/net/tcp` once as the same unprivileged user.
+It reports local IPv4 TCP sockets in LISTEN state, including loopback and
+wildcard binds. It does not open a connection or need a network adapter.
+
+```json
+{"version":1,"listeners":[{"address":"127.0.0.1","port":8080}]}
+```
+
+An empty array means the table had no IPv4 listeners. An unreadable or
+invalid table fails the command. The host knows which ports it forwards
+and matches this snapshot against its live bindings.
+
+Run `ruby test/ports.rb` for the parser fixtures and `script/smoke --stock --agent`
+for a compiled-agent check on Alpine.

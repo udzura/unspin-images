@@ -4,7 +4,7 @@
 
 ## 配布版の Alpine で unspin-agent を試す
 
-[unspin-agent](agent/README.md) は Spinel でコンパイルした AArch64 Linux 用のプログラム。一般ユーザーで `unspin-agent stats` を実行すると、ゲストの CPU、メモリ、プロセス数、通信量、ブロック I/O を JSON で 1 回出力する。カーネルの変更やネットワークは不要。
+[unspin-agent](agent/README.md) は Spinel でコンパイルした AArch64 Linux 用のプログラム。一般ユーザーで `unspin-agent stats` を実行すると、ゲストの CPU、メモリ、プロセス数、通信量、ブロック I/O を JSON で 1 回出力する。`unspin-agent ports` はゲストで待ち受け中の IPv4 TCP アドレスとポートを一覧にする。どちらもカーネルの変更や外部ネットワークは不要。
 
 [VM とイメージ](#ビルド済みのカーネルを試す)、Ruby と Prism、Zig、[Spinel](https://github.com/matz/spinel/tree/2fd3bb6c2de760604359e48ec71d78b7be4b95f2) を用意する。検証時は unspin 0.3.0 と同じリビジョンを使用した。ビルド済みの Spinel があれば、`SPINEL_DIR` に同じリビジョンの Git ソースツリー、`SPINEL_BIN` にコンパイラのパスを指定できる。既定値は `../../matz/spinel` とその中の `bin/spinel`。
 
@@ -13,7 +13,7 @@
 ./script/smoke --stock --agent
 ```
 
-テストは一時 VM に `build/unspin-agent` を転送し、2 回分の JSON を検証して停止する。自前のカーネルでも試す場合は `./script/smoke --agent` を使う。
+テストは一時 VM に `build/unspin-agent` を転送し、統計のサンプル 2 回分と、全アドレスおよびループバック限定の TCP 待ち受けを検証して停止する。自前のカーネルでも試す場合は `./script/smoke --agent` を使う。
 
 ## static Tracepoint で I/O を計測する
 
