@@ -13,5 +13,5 @@ if [[ ${1:-} == --setup ]]; then
 fi
 run_in_builder 'script/build-kernel'
 mkdir -p dist
-run_in_builder 'tar -C dist -cf - vmlinux32.wasm kernel.config bpf-check' | tar -xf - -C dist
+run_in_builder 'tar -C dist -cf - vmlinux32.wasm kernel.config bpf-check io-check' | tar -xf - -C dist
 script/bundle

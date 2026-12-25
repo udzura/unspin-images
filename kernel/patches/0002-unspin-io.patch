@@ -1,7 +1,7 @@
 Subject: [PATCH] char: expose syscall and block I/O counters in /dev/unspin-io
 
 Keep the hot path to counter increments. Each open registers typed
-callbacks and has its own measurement window and seq_file snapshot.
+callbacks and its own cumulative counters. Seek to zero to resample.
 
 diff --git a/drivers/char/Kconfig b/drivers/char/Kconfig
 --- a/drivers/char/Kconfig
@@ -13,10 +13,10 @@ diff --git a/drivers/char/Kconfig b/drivers/char/Kconfig
 +	bool "Unspin guest I/O counters"
 +	depends on WASM_STATIC_TRACEPOINTS && BLOCK && HAVE_SYSCALL_TRACEPOINTS
 +	help
-+	  Provide a root-only /dev/unspin-io device. Read it once to see
-+	  successful read(2) and write(2) byte counts, block completion
-+	  bytes and block errors across the guest since open. Close the
-+	  device to stop accounting.
++	  Provide a root-only /dev/unspin-io device for guest-wide read(2),
++	  write(2), block completion bytes and block errors since open.
++	  Seek to zero before each subsequent read to sample the same
++	  counters. Close the device to stop accounting.
 +
  source "drivers/tty/Kconfig"
 diff --git a/drivers/char/Makefile b/drivers/char/Makefile
@@ -32,9 +32,9 @@ new file mode 100644
 +++ b/drivers/char/unspin_io.c
 @@ -0,0 +1,136 @@
 +// SPDX-License-Identifier: GPL-2.0
-+// One measurement per open, across the entire guest. The first read
-+// samples the counters independently. Closing the last reference detaches
-+// both callbacks before freeing their shared state.
++// One set of guest-wide counters per open. Each read from offset zero
++// samples them independently. Closing the last reference detaches both
++// callbacks before freeing their shared state.
 +#include <linux/atomic.h>
 +#include <linux/blk-mq.h>
 +#include <linux/fs.h>
@@ -117,7 +117,6 @@ new file mode 100644
 +
 +	/* misc_open set this to the miscdevice. seq_open needs an empty slot. */
 +	file->private_data = NULL;
-+	nonseekable_open(inode, file);
 +	err = single_open(file, io_show, c);
 +	if (err)
 +		goto free_counts;
@@ -152,6 +151,7 @@ new file mode 100644
 +static const struct file_operations io_fops = {
 +	.open = io_open,
 +	.read = seq_read,
++	.llseek = seq_lseek,
 +	.release = io_close,
 +};
 +

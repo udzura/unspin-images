@@ -48,6 +48,7 @@ Dir.mktmpdir("verify-", "build") do |dir|
                          timeout: 180) do |vm|
     serial&.close
     if io
+      upload(vm, "dist/io-check", "/tmp/io-check")
       upload(vm, "test/io-demo", "/tmp/io-demo")
       upload(vm, "build/io-view", "/tmp/io-view")
     else
@@ -61,6 +62,7 @@ Dir.mktmpdir("verify-", "build") do |dir|
 
     if io
       check(vm.exec("/bin/sh", "-ec", 'test -c /dev/unspin-io && ! test -r /dev/unspin-io', user: "user"))
+      check(vm.exec("/tmp/io-check", user: "0"))
       check_charts(vm.exec("/tmp/io-demo", user: "0"), 4)
       puts "\nGuest I/O over 1 second"
       check_charts(vm.exec("/tmp/io-view", "1", user: "0"), 1)
