@@ -1,0 +1,36 @@
+Subject: [PATCH] wasm: build static tracepoint probes without event output
+
+The Wasm port can call typed probes but has no full event tracer.
+Skip trace event output code when only the static hooks are enabled.
+Build the devres trace definitions under the same condition as their users.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -3,3 +3,10 @@
+ menu "Wasm-specific options"
+
++config WASM_STATIC_TRACEPOINTS
++	bool "Static tracepoint callbacks"
++	select TRACEPOINTS
++	help
++	  Enable in-kernel probes on existing tracepoints without requiring
++	  ftrace, perf events or BPF trace programs.
++
+ #
+diff --git a/include/trace/define_trace.h b/include/trace/define_trace.h
+--- a/include/trace/define_trace.h
++++ b/include/trace/define_trace.h
+@@ -131,3 +131,3 @@
+-#ifdef TRACEPOINTS_ENABLED
++#if defined(TRACEPOINTS_ENABLED) && defined(CONFIG_EVENT_TRACING)
+ #include <trace/trace_events.h>
+ #include <trace/perf.h>
+diff --git a/drivers/base/Makefile b/drivers/base/Makefile
+--- a/drivers/base/Makefile
++++ b/drivers/base/Makefile
+@@ -34,3 +34,3 @@
+ # define_trace.h needs to know how to find our header
+ CFLAGS_trace.o		:= -I$(src)
+-obj-$(CONFIG_TRACING)	+= trace.o
++obj-$(CONFIG_TRACEPOINTS)	+= trace.o

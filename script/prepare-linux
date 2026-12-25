@@ -17,6 +17,26 @@ if ! git -C "$tree" rev-parse --verify -q kw-arm64-user >/dev/null; then
   git -C "$tree" switch -c kw-arm64-user
 fi
 git -C "$tree" merge-base --is-ancestor "$base" HEAD
+# Keep local changes in the worktree so unkernel includes them in its build ID.
+# Reuse the case-sensitive Linux checkout across incremental builds. Refuse to
+# overwrite a conflicting edit when replacing a previously applied series.
+patch=$PWD/build/unspin-linux.patch
+next=$patch.new
+: > "$next"
+while IFS= read -r name; do
+  cat "kernel/patches/$name" >> "$next"
+done < kernel/patches/series
+if [[ -s $patch ]] && ! cmp -s "$patch" "$next"; then
+  # Changing branches can also *remove* patches from the series.
+  if ! git -C "$tree" apply --check "$patch" 2>/dev/null; then
+    git -C "$tree" apply --reverse "$patch"
+  fi
+fi
+if ! git -C "$tree" apply --reverse --check "$next" 2>/dev/null; then
+  git -C "$tree" apply "$next"
+fi
+mv "$next" "$patch"
+
 # Merge into the generated source tree before unkernel computes its build ID.
 config=arch/wasm/configs/kw_defconfig
 git -C "$tree" show "HEAD:$config" > build/kw_defconfig
