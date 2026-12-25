@@ -16,6 +16,7 @@ def guest_console(host, variant:)
     if variant == "io"
       puts "  sudo /tmp/io-demo      # read/write とブロック I/O を比較\r"
       puts "  sudo /tmp/io-view 3    # ゲスト全体の I/O を 3 秒間計測\r"
+      puts "  sudo /tmp/io-view --watch   # 毎秒の差分を表示（Ctrl+C で終了）\r"
     else
       stock = variant == "stock"
       puts "  sudo /tmp/bpf-check#{stock ? '    # ENOSYS' : ''}\r"
