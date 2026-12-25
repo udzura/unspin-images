@@ -16,7 +16,7 @@ measure() {
     exec 3<&-
 
     printf '\n%s\n' "$label"
-    printf '%s\n' "$report"
+    printf '%s\n' "$report" | /tmp/io-view -
     # Counters include the rest of the guest. Only the workload is a lower bound.
     printf '%s\n' "$report" | awk -v required="$required" '
         NF != 2 || $2 !~ /^[0-9]+$/ { exit 1 }

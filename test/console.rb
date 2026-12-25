@@ -15,6 +15,7 @@ def guest_console(host, variant:)
     puts "\r\n#{label}の一時 VM です。Ctrl+] で停止します。\r"
     if variant == "io"
       puts "  sudo /tmp/io-demo      # read/write とブロック I/O を比較\r"
+      puts "  sudo /tmp/io-view 3    # ゲスト全体の I/O を 3 秒間計測\r"
     else
       stock = variant == "stock"
       puts "  sudo /tmp/bpf-check#{stock ? '    # ENOSYS' : ''}\r"

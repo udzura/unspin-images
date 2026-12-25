@@ -1,17 +1,69 @@
 # unspin-images
 
-[unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
+[unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF と static Tracepoint を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
 
 ## static Tracepoint で I/O を計測する
 
+ビルド済みの `dist/unkernel.wasm` を使い、ゲスト内で [Ruby の棒グラフ](examples/io-view.rb) を表示する。初めて環境を用意する場合は下の「ビルドの準備」と「macOS からビルドする」を先に参照。
+
 ```sh
 ./script/smoke --io
-./script/smoke --io --console
 ```
 
-自動テストは [ゲストのデモ](test/io-demo) で 256 KiB ずつの転送を 4 種類実行し、計測値とアクセス権を確認して停止する。対話モードでは Alpine で `sudo /tmp/io-demo` を実行する。終了は **Ctrl+]**。`--io` のときだけ空の一時 ext4 ディスクを `/data` にマウントし、VM 停止後にディスクごと破棄する。
+[デモ](test/io-demo) が 256 KiB の転送を 4 種類実行する。続けてゲスト全体を 1 秒間計測する。デバイスのアクセス権、転送量の下限、エラー数、グラフの表示を確認し、VM が停止して `PASS` になれば成功。起動ログは `build/io.log`。`--io` のときだけ一時的な ext4 ディスクを `/data` にマウントし、停止後にディスクごと破棄する。通常の `unspin up` には影響しない。
 
-[組み込みドライバ](kernel/patches/0002-unspin-io.patch) は root 用の `/dev/unspin-io` を開くたびに `sys_exit` と `block_rq_complete` を購読する。最初の読み出し時にその区間のカウンタを返し、最後の参照を閉じると解除する。アプリケーション側は成功した `read(2)` と `write(2)` のバイト数。端末、パイプ、ソケットも含み、`readv` や `mmap` は対象外。ブロック側は全デバイスで正常に完了した読み書きのバイト数とエラー通知の件数。いずれもゲスト全体が対象で、他の処理や ext4 のメタデータ更新も含む。
+### 自分で計測する
+
+ホストで `./script/smoke --io --console` を実行する。Alpine のプロンプトが出たら、次のコマンドを試せる。終了は **Ctrl+]**。
+
+```sh
+sudo /tmp/io-demo       # 4 種類の転送を比較
+sudo /tmp/io-view 3     # この先 3 秒間を計測（1〜60 秒、既定 1 秒）
+```
+
+任意のコマンドを挟む場合は、先にデバイスを開き、コマンドが終わってから同じファイル記述子を読む。次の例では 1 MiB を転送する。最後の行を `cat <&3` に変えると生のカウンタが見られる。
+
+```sh
+sudo sh -c '
+  exec 3</dev/unspin-io
+  dd if=/dev/zero of=/dev/null bs=4096 count=256 status=none
+  /tmp/io-view - <&3
+'
+```
+
+### グラフの読み方
+
+[組み込みの C ドライバ](kernel/patches/0002-unspin-io.patch) は root 専用の `/dev/unspin-io` を開くたびに計測を開始する。最初の読み出しで値を返し、そのファイル記述子の最後の参照を閉じるとコールバックを解除する。棒の長さはグラフごとに最大値を基準にする。右端は計測区間の合計バイト数。
+
+- `sys_exit` では成功した `read(2)` と `write(2)` の戻り値を加算する。端末やパイプ、ソケットも含む。`readv` や `mmap` は対象外。
+- `block_rq_complete` では読み書きの完了バイト数を部分完了ごとに加算する。エラー通知は件数で表示する。
+- どちらもゲスト全体が対象。他のプロセスやファイルシステムの処理も入り、ホストの物理ディスクの転送量とは異なる。
+
+Linux 7.3.8+（`5173eb481e15`）、Alpine 3.24.4、unspin 0.3.0 での実測例。全区間でブロックエラーは 0 件だった。
+
+| 転送 | read(2) | write(2) | ブロック読み込み | ブロック書き込み |
+| --- | ---: | ---: | ---: | ---: |
+| `/dev/zero` → `/dev/null` | 256 KiB | 256 KiB | 0 | 0 |
+| ext4 に書き込み、fsync | 256 KiB | 256 KiB | 0 | 288 KiB |
+| 同じファイルを通常読み込み | 256 KiB | 256 KiB | 0 | 0 |
+| 同じファイルを直接読み込み | 256 KiB | 256 KiB | 256 KiB | 0 |
+
+書いた直後の通常読み込みではページキャッシュから取得できる。直接読み込み（`iflag=direct`）に切り替えるとブロック読み込みが見える。書き込みでは ext4 のメタデータなども含み得るため、288 KiB は固定の期待値にしていない。
+
+### ビルドの準備
+
+[VM とイメージの準備](#ビルド済みのカーネルを試す) に加えて、ホスト側には Ruby と Prism、Zig、ビルド済みの Spinel ソースツリーが必要。検証環境は Ruby 4.0.8、Zig 0.17.1、[Spinel 35e811f21](https://github.com/udzura/spinel/commit/35e811f21e312c457a22894a758c649163bd0492)。既定の `../../matz/spinel` に `HEAD` と一致する `bin/spinel` があればそのまま使える。別に用意する例を示す。
+
+```sh
+export PATH="$(brew --prefix ruby)/bin:$PATH"
+export SPINEL_DIR="$PWD/build/spinel"
+git clone https://github.com/udzura/spinel.git "$SPINEL_DIR"
+git -C "$SPINEL_DIR" checkout --detach 35e811f21e312c457a22894a758c649163bd0492
+make -C "$SPINEL_DIR" deps
+make -C "$SPINEL_DIR" -j2 bin/spinel
+```
+
+初回の `--io` は [ビルドスクリプト](script/build-io-view) で Ruby を C に変換し、同じリビジョンのランタイムと静的リンクして AArch64 Linux 用の `build/io-view` を作る。ゲスト内に Ruby やコンパイラは不要。サンプルやスクリプトを更新すると再ビルドされる。Spinel 自体を切り替えた場合は `./script/build-io-view` を実行する。
 
 ## ビルド済みのカーネルを試す
 
@@ -22,8 +74,8 @@
 
 どちらも同じ [検査プログラム](test/bpf.c) を vsock で送り、ゲストの root で 1 要素の BPF array map を作成する。配布版は `ENOSYS` を期待する。自前ビルドではさらに [ゲスト内のテスト](test/bpf-demo) を実行する。
 
-- macOS では Homebrew 版 unspin 0.3.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.1（旧 0.4.0 も探索） を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
-- 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.2.0 の値](https://github.com/udzura/unspin/blob/v0.2.0/lib/unspin/images.rb) で検査する。
+- macOS では Homebrew 版 unspin 0.3.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.1（旧 0.4.0 も探索）を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
+- 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.3.0 の値](https://github.com/udzura/unspin/blob/v0.3.0/lib/unspin/images.rb) で検査する。
 - 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。外部ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。自動テストの起動ログは `build/stock.log` と `build/ebpf.log`。
 - 通常の `unspin up` は引き続き配布版を使う。テストから既存プロジェクトや共有キャッシュへの書き込みは行わない。
 
@@ -98,13 +150,18 @@ limactl stop unspin-images
 
 - [追加パッチの一覧](kernel/patches/series) は上流パッチの適用後、ビルド ID の計算前に適用する。`CONFIG_WASM_STATIC_TRACEPOINTS=y` が `TRACEPOINTS` を選択し、カーネル内の C コールバックを有効にする。ftrace、perf、BPF の tracepoint アタッチは使わない。
 - `script/prepare-linux` は前回適用したパッチ列を `build/unspin-linux.patch` に保存する。再ビルドでは同じ変更を重ねず、パッチ列が変わったときは前回分を戻してから適用する。
-
 - [unkernel の固定リビジョン](https://github.com/pithings/unkernel/tree/8c60aa603a3e57e385b2abc7217702faf9a6cf81) の Linux 7.3.8 とパッチ一式を使用する。上流の `kw_defconfig` に [kernel/ebpf.config](kernel/ebpf.config) を重ね、ビルド後にも全項目が反映されたことを検査する。非特権ユーザーの BPF はデフォルトで無効にする。
 - Ubuntu の LLVM 22 を使い、上流のパッチを当てた LLD を単独でビルドする。kwemu は Zig 0.16.0 でコンパイルし、上流の `kernel/build.sh kernel` で Wasm を生成する。
 - `dist/vmlinux32.wasm` に配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-## 起動確認の記録（2026-12-24）
+Tracepoint と I/O ドライバを含む Wasm は 12,264,603 バイト。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
+
+```text
+544b16512b5a095e0279b1566ec6415629bfe752633eaef0f27bca4acea55cd5  unkernel.wasm
+```
+
+## 旧 eBPF 版の起動確認の記録（2026-12-24）
 
 Apple Silicon、macOS 27.2.1、unspin 0.2.0 同梱の Spinel 版 VM（Wardite 1.5.0、wardite-unkernel 0.4.0）。Linux 7.3.8+ と Alpine 3.24.4 を使用した。
 

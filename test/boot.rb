@@ -15,6 +15,15 @@ def check(result, expected = 0)
   abort "Unexpected guest test result: #{result.inspect}" unless result.exitstatus == expected
 end
 
+def check_charts(result, count)
+  check(result)
+  ["read(2)", "write(2)", "block read", "block write"].each do |label|
+    bars = result.stdout.scan(/^  #{Regexp.escape(label)} +\|[# ]+\| +\d+ B\r?$/)
+    abort "Expected #{count} bars for #{label}" unless bars.size == count
+  end
+  abort "Missing chart or block errors" unless result.stdout.scan(/^  block errors +0\r?$/).size == count
+end
+
 def upload(vm, path, dest)
   check(vm.exec("/bin/sh", "-ec", 'cat > "$1" && chmod 755 "$1"', "upload", dest,
                 user: "0", stdin: File.binread(path)))
@@ -40,6 +49,7 @@ Dir.mktmpdir("verify-", "build") do |dir|
     serial&.close
     if io
       upload(vm, "test/io-demo", "/tmp/io-demo")
+      upload(vm, "build/io-view", "/tmp/io-view")
     else
       upload(vm, "dist/bpf-check", "/tmp/bpf-check")
       upload(vm, "test/bpf-demo", "/tmp/bpf-demo") unless stock
@@ -51,7 +61,9 @@ Dir.mktmpdir("verify-", "build") do |dir|
 
     if io
       check(vm.exec("/bin/sh", "-ec", 'test -c /dev/unspin-io && ! test -r /dev/unspin-io', user: "user"))
-      check(vm.exec("/tmp/io-demo", user: "0"))
+      check_charts(vm.exec("/tmp/io-demo", user: "0"), 4)
+      puts "\nGuest I/O over 1 second"
+      check_charts(vm.exec("/tmp/io-view", "1", user: "0"), 1)
       next
     end
 
