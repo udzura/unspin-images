@@ -2,7 +2,7 @@
 
 require "io/console"
 
-def guest_console(host, stock:)
+def guest_console(host, variant:)
   STDIN.raw do
     # Keep the shell prompt below the usage hints, after the guest's boot log.
     boot = +"".b
@@ -11,9 +11,15 @@ def guest_console(host, stock:)
     end
     lines, newline, prompt = boot.rpartition("\n")
     STDOUT.write(lines, newline)
-    puts "\r\n#{stock ? '配布版' : 'eBPF 版'}の一時 VM です。Ctrl+] で停止します。\r"
-    puts "  sudo /tmp/bpf-check#{stock ? '    # ENOSYS' : ''}\r"
-    puts "  sudo /tmp/bpf-demo     # map と cgroup/connect4 を検証\r" unless stock
+    label = {"stock" => "配布版", "ebpf" => "eBPF 版", "io" => "I/O 計測版"}.fetch(variant)
+    puts "\r\n#{label}の一時 VM です。Ctrl+] で停止します。\r"
+    if variant == "io"
+      puts "  sudo /tmp/io-demo      # read/write とブロック I/O を比較\r"
+    else
+      stock = variant == "stock"
+      puts "  sudo /tmp/bpf-check#{stock ? '    # ENOSYS' : ''}\r"
+      puts "  sudo /tmp/bpf-demo     # map と cgroup/connect4 を検証\r" unless stock
+    end
     STDOUT.write("\r\n", prompt)
 
     loop do

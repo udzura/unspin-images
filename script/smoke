@@ -3,11 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 variant=ebpf
 mode=smoke
+usage() {
+  echo "usage: script/smoke [--stock | --io] [--console]" >&2
+  exit 2
+}
 for flag in "$@"; do
   case "$flag" in
-    --stock) variant=stock ;;
+    --stock|--io)
+      [[ $variant == ebpf ]] || usage
+      variant=${flag#--}
+      ;;
     --console) mode=console ;;
-    *) echo "usage: script/smoke [--stock] [--console]" >&2; exit 2 ;;
+    *) usage ;;
   esac
 done
 if [[ $mode == console && ( ! -t 0 || ! -t 1 ) ]]; then
@@ -27,5 +34,14 @@ else
   (cd dist && shasum -a 256 -c SHA256SUMS)
   kernel=dist/unkernel.wasm
 fi
+if [[ $variant == io ]]; then
+  grep -qx CONFIG_TRACEPOINTS=y dist/kernel.config && grep -qx CONFIG_UNSPIN_IO=y dist/kernel.config ||
+    { echo 'Rebuild with ./script/lima-build for /dev/unspin-io' >&2; exit 1; }
+fi
+# macOS may still provide Ruby 2.6 ahead of the Homebrew Ruby.
+ruby=${RUBY:-ruby}
+if [[ $ruby == ruby ]] && ! ruby -e 'exit RUBY_VERSION >= "3.2"' && command -v brew >/dev/null; then
+  ruby="$(brew --prefix ruby)/bin/ruby"
+fi
 mkdir -p build
-exec ruby test/boot.rb "$UNSPIN_VM_BIN" "$kernel" "$images/alpine.erofs" "$variant" "$mode"
+exec "$ruby" test/boot.rb "$UNSPIN_VM_BIN" "$kernel" "$images/alpine.erofs" "$variant" "$mode"

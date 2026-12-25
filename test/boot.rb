@@ -2,13 +2,17 @@
 
 require "socket"
 require "tmpdir"
-require File.expand_path("lib/wardite/unkernel", ENV.fetch("WARDITE_UNKERNEL_DIR",
-  "../unspin/vendor/packages/wardite-unkernel-0.4.0"))
+package = ENV.fetch("WARDITE_UNKERNEL_DIR") do
+  %w[0.4.1 0.4.0].map { |version| "../unspin/vendor/packages/wardite-unkernel-#{version}" }
+                 .find { |dir| File.file?("#{dir}/lib/wardite/unkernel.rb") }
+end
+abort "Set WARDITE_UNKERNEL_DIR or run spin vendor in ../unspin" unless package
+require File.expand_path("lib/wardite/unkernel", package)
 
 def check(result, expected = 0)
   print result.stdout
   warn result.stderr unless result.stderr.empty?
-  abort "Unexpected BPF test result: #{result.inspect}" unless result.exitstatus == expected
+  abort "Unexpected guest test result: #{result.inspect}" unless result.exitstatus == expected
 end
 
 def upload(vm, path, dest)
@@ -18,6 +22,7 @@ end
 
 binary, wasm, alpine, variant, mode = ARGV
 stock = variant == "stock"
+io = variant == "io"
 interactive = mode == "console"
 require_relative "console" if interactive
 log = interactive ? STDERR : File.expand_path("build/#{variant}.log")
@@ -27,15 +32,26 @@ puts "Boot log: #{log}" unless interactive
 Dir.mktmpdir("verify-", "build") do |dir|
   wmir = File.join(dir, "unkernel.wmir")
   system(binary, "--compile-wmir", wasm, wmir, exception: true)
+  disk = File.join(dir, "io.ext4") if io
   # Keep the regular unspin installation, cache, project and disks untouched.
   host, serial = UNIXSocket.pair if interactive
-  Wardite::Unkernel.boot(host_command: [binary, wmir, alpine], log: log, console_io: serial,
+  Wardite::Unkernel.boot(host_command: [binary, wmir, alpine], log: log, data: disk, console_io: serial,
                          timeout: 180) do |vm|
     serial&.close
-    upload(vm, "dist/bpf-check", "/tmp/bpf-check")
-    upload(vm, "test/bpf-demo", "/tmp/bpf-demo") unless stock
+    if io
+      upload(vm, "test/io-demo", "/tmp/io-demo")
+    else
+      upload(vm, "dist/bpf-check", "/tmp/bpf-check")
+      upload(vm, "test/bpf-demo", "/tmp/bpf-demo") unless stock
+    end
     if interactive
-      guest_console(host, stock: stock)
+      guest_console(host, variant: variant)
+      next
+    end
+
+    if io
+      check(vm.exec("/bin/sh", "-ec", 'test -c /dev/unspin-io && ! test -r /dev/unspin-io', user: "user"))
+      check(vm.exec("/tmp/io-demo", user: "0"))
       next
     end
 

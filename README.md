@@ -1,6 +1,17 @@
 # unspin-images
 
-[unspin 0.2.0](https://github.com/udzura/unspin/releases/tag/v0.2.0) 用に eBPF を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
+[unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
+
+## static Tracepoint で I/O を計測する
+
+```sh
+./script/smoke --io
+./script/smoke --io --console
+```
+
+自動テストは [ゲストのデモ](test/io-demo) で 256 KiB ずつの転送を 4 種類実行し、計測値とアクセス権を確認して停止する。対話モードでは Alpine で `sudo /tmp/io-demo` を実行する。終了は **Ctrl+]**。`--io` のときだけ空の一時 ext4 ディスクを `/data` にマウントし、VM 停止後にディスクごと破棄する。
+
+[組み込みドライバ](kernel/patches/0002-unspin-io.patch) は root 用の `/dev/unspin-io` を開くたびに `sys_exit` と `block_rq_complete` を購読する。最初の読み出し時にその区間のカウンタを返し、最後の参照を閉じると解除する。アプリケーション側は成功した `read(2)` と `write(2)` のバイト数。端末、パイプ、ソケットも含み、`readv` や `mmap` は対象外。ブロック側は全デバイスで正常に完了した読み書きのバイト数とエラー通知の件数。いずれもゲスト全体が対象で、他の処理や ext4 のメタデータ更新も含む。
 
 ## ビルド済みのカーネルを試す
 
@@ -11,7 +22,7 @@
 
 どちらも同じ [検査プログラム](test/bpf.c) を vsock で送り、ゲストの root で 1 要素の BPF array map を作成する。配布版は `ENOSYS` を期待する。自前ビルドではさらに [ゲスト内のテスト](test/bpf-demo) を実行する。
 
-- macOS では Homebrew 版 unspin 0.2.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.0 を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
+- macOS では Homebrew 版 unspin 0.3.0、Ruby 4.0、隣の `../unspin` で `spin vendor` 済みの wardite-unkernel 0.4.1（旧 0.4.0 も探索） を使う。別の場所を使う場合は `UNSPIN_VM_BIN` に VM 実行ファイル、`WARDITE_UNKERNEL_DIR` に wardite-unkernel のソースルートを指定する。
 - 配布版の `unkernel.wasm` と `alpine.erofs` は `unspin prepare` で取得しておく。参照先は `${UNSPIN_HOME:-$HOME/.unspin}/images/` 以下。両ファイルの SHA-256 は [unspin 0.2.0 の値](https://github.com/udzura/unspin/blob/v0.2.0/lib/unspin/images.rb) で検査する。
 - 両カーネルともテスト用の一時ディレクトリに WMIR を生成する。外部ネットワーク、永続ディスク、共有ディレクトリは無効。テスト終了時にはゲストを停止する。自動テストの起動ログは `build/stock.log` と `build/ebpf.log`。
 - 通常の `unspin up` は引き続き配布版を使う。テストから既存プロジェクトや共有キャッシュへの書き込みは行わない。

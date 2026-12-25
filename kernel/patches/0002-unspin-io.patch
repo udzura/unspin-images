@@ -1,0 +1,169 @@
+Subject: [PATCH] char: expose syscall and block I/O counters in /dev/unspin-io
+
+Keep the hot path to counter increments. Each open registers typed
+callbacks and has its own measurement window and seq_file snapshot.
+
+diff --git a/drivers/char/Kconfig b/drivers/char/Kconfig
+--- a/drivers/char/Kconfig
++++ b/drivers/char/Kconfig
+@@ -6,3 +6,12 @@
+ menu "Character devices"
+
++config UNSPIN_IO
++	bool "Unspin guest I/O counters"
++	depends on WASM_STATIC_TRACEPOINTS && BLOCK && HAVE_SYSCALL_TRACEPOINTS
++	help
++	  Provide a root-only /dev/unspin-io device. Read it once to see
++	  successful read(2) and write(2) byte counts, block completion
++	  bytes and block errors across the guest since open. Close the
++	  device to stop accounting.
++
+ source "drivers/tty/Kconfig"
+diff --git a/drivers/char/Makefile b/drivers/char/Makefile
+--- a/drivers/char/Makefile
++++ b/drivers/char/Makefile
+@@ -8,2 +8,3 @@
+ obj-y				+= misc.o
++obj-$(CONFIG_UNSPIN_IO)		+= unspin_io.o
+ obj-$(CONFIG_TEST_MISC_MINOR)	+= misc_minor_kunit.o
+diff --git a/drivers/char/unspin_io.c b/drivers/char/unspin_io.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/char/unspin_io.c
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: GPL-2.0
++// One measurement per open, across the entire guest. The first read
++// samples the counters independently. Closing the last reference detaches
++// both callbacks before freeing their shared state.
++#include <linux/atomic.h>
++#include <linux/blk-mq.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/miscdevice.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <asm/unistd.h>
++#include <trace/events/block.h>
++#include <trace/events/syscalls.h>
++
++struct io_counts {
++	atomic64_t read_bytes;
++	atomic64_t write_bytes;
++	atomic64_t block_read_bytes;
++	atomic64_t block_write_bytes;
++	atomic64_t block_errors;
++};
++
++/* Count successful read(2) and write(2), including pipes and sockets. */
++static void on_sys_exit(void *data, struct pt_regs *regs, long ret)
++{
++	struct io_counts *c = data;
++
++	if (ret <= 0)
++		return;
++
++	switch (syscall_get_nr(current, regs)) {
++	case __NR_read:
++		atomic64_add(ret, &c->read_bytes);
++		break;
++	case __NR_write:
++		atomic64_add(ret, &c->write_bytes);
++		break;
++	}
++}
++
++/* A single request may complete in several parts. Count each part once. */
++static void on_complete(void *data, struct request *rq,
++			blk_status_t status, unsigned int bytes)
++{
++	struct io_counts *c = data;
++
++	if (status != BLK_STS_OK) {
++		atomic64_inc(&c->block_errors);
++		return;
++	}
++	switch (req_op(rq)) {
++	case REQ_OP_READ:
++		atomic64_add(bytes, &c->block_read_bytes);
++		break;
++	case REQ_OP_WRITE:
++		atomic64_add(bytes, &c->block_write_bytes);
++		break;
++	default:
++		break;
++	}
++}
++
++static int io_show(struct seq_file *m, void *unused)
++{
++	struct io_counts *c = m->private;
++
++	seq_printf(m, "read_bytes %lld\n", atomic64_read(&c->read_bytes));
++	seq_printf(m, "write_bytes %lld\n", atomic64_read(&c->write_bytes));
++	seq_printf(m, "block_read_bytes %lld\n", atomic64_read(&c->block_read_bytes));
++	seq_printf(m, "block_write_bytes %lld\n", atomic64_read(&c->block_write_bytes));
++	seq_printf(m, "block_error_events %lld\n", atomic64_read(&c->block_errors));
++	return 0;
++}
++
++static int io_open(struct inode *inode, struct file *file)
++{
++	struct io_counts *c;
++	int err;
++
++	c = kzalloc(sizeof(*c), GFP_KERNEL);
++	if (!c)
++		return -ENOMEM;
++
++	/* misc_open set this to the miscdevice. seq_open needs an empty slot. */
++	file->private_data = NULL;
++	nonseekable_open(inode, file);
++	err = single_open(file, io_show, c);
++	if (err)
++		goto free_counts;
++	err = register_trace_block_rq_complete(on_complete, c);
++	if (err)
++		goto release_seq;
++	err = register_trace_sys_exit(on_sys_exit, c);
++	if (!err)
++		return 0;
++
++	unregister_trace_block_rq_complete(on_complete, c);
++	tracepoint_synchronize_unregister();
++release_seq:
++	single_release(inode, file);
++free_counts:
++	kfree(c);
++	return err;
++}
++
++static int io_close(struct inode *inode, struct file *file)
++{
++	struct seq_file *m = file->private_data;
++	struct io_counts *c = m->private;
++
++	unregister_trace_sys_exit(on_sys_exit, c);
++	unregister_trace_block_rq_complete(on_complete, c);
++	tracepoint_synchronize_unregister();
++	kfree(c);
++	return single_release(inode, file);
++}
++
++static const struct file_operations io_fops = {
++	.open = io_open,
++	.read = seq_read,
++	.release = io_close,
++};
++
++static struct miscdevice io_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "unspin-io",
++	.mode = 0400,
++	.fops = &io_fops,
++};
++
++static int __init unspin_io_init(void)
++{
++	return misc_register(&io_dev);
++}
++late_initcall(unspin_io_init);
