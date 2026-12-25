@@ -11,7 +11,9 @@ esac
 host=${SPINEL_DIR:-../../matz/spinel}
 rev=$(git -C "$host" rev-parse HEAD)
 compiler=${SPINEL_BIN:-$host/bin/spinel}
-if [[ ! -x $compiler || $("$compiler" --version) != *"${rev:0:9}"* ]]; then
+# A shallow Spinel checkout can report a shorter Git abbreviation.
+if [[ ! -x $compiler || ! $("$compiler" --version) =~ \(([[:xdigit:]]{7,40})\) ||
+      $rev != "${BASH_REMATCH[1]}"* ]]; then
   echo "Use SPINEL_DIR and a matching compiler (SPINEL_BIN or bin/spinel)" >&2
   exit 1
 fi
