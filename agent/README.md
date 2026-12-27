@@ -58,3 +58,25 @@ Send one byte, `S` for stats or `P` for ports. The reply is `J`, an unsigned
 32-bit little-endian byte count and the corresponding JSON document.
 Unknown requests close the stream. A fresh connection reuses the same
 Spinel process. The one-shot commands above remain available.
+
+### Guest commands
+
+After the greeting, send `E`, then the argv block size and stdin size
+(two little-endian uint32 values). The argv block contains one or more
+NUL-terminated strings, including the command. The first string must be
+nonempty. The input bytes follow immediately. The limits are 65,535 bytes
+for argv and 4,096 for stdin. This lets the agent fill a pipe before
+launching the child. The controller uses kwtty for larger transfers.
+
+The agent spawns the program directly with the same user, groups, home
+and environment as the collector. Requests cannot change credentials.
+Each child has its own pipes and session. The agent multiplexes up to
+64 children, drains both output streams and reaps them. A command has a
+180-second deadline. On snapshot restore an inherited command continues
+to run even if its original output consumer is gone.
+
+All reply frames use the same five-byte header as samples. `O` and `R`
+carry binary stdout and stderr. A final `X` carries two bytes, either
+`0, exit_status` or `1, signal_number`. A `!` frame reports a request or
+launch error. A host that loses the connection after sending a command
+must report the uncertainty to the caller without resending the command.
