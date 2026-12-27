@@ -96,6 +96,8 @@ Dir.mktmpdir("verify-", "build") do |dir|
       end
       abort "Guest clock did not advance" unless samples.last.fetch("time_ns") > samples.first.fetch("time_ns")
       check_ports(vm)
+      require_relative "resident"
+      check_resident(vm)
       next
     end
     if io
