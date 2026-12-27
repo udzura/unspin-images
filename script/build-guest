@@ -41,7 +41,7 @@ git -C "$host" archive "$rev" | tar -xf - -C "$work"
 "$compiler" -c "$source_file" -o "$work/main.c"
 sources=("$work/main.c")
 if [[ $name == unspin-agent ]]; then
-  sources+=("$work/packages/json/sp_json.c")
+  sources+=("$work/packages/json/sp_json.c" agent/resident.c)
 fi
 make -s -C "$work" -j"${JOBS:-2}" NO_CCACHE=1 CC="zig cc -target $target -mcpu=generic" \
   AR_DET=zig lib/libspinel_rt.a

@@ -39,3 +39,22 @@ and matches this snapshot against its live bindings.
 
 Run `ruby test/ports.rb` for the parser fixtures and `script/smoke --stock --agent`
 for a compiled-agent check on Alpine.
+
+## Resident collector
+
+`unspin-agent serve` is a controller entry point. Run it as the ordinary
+guest user, with a fresh 32-byte identifier on stdin. It binds a guest
+AF_VSOCK stream socket on an ephemeral port and prints the decimal port
+to stdout. The detached process blocks between requests. It refuses root
+startup and accepts only host CID 2. It opens no TCP listener.
+
+Each connection starts with `USA1` followed by the identifier. The host
+checks both before sending any data. This identifies a listener across
+snapshot restore and port reuse within the same trusted guest. It does
+not isolate processes that share a guest UID. Changing the passwd or
+group file retires the listener on the next connection, before dispatch.
+
+Send one byte, `S` for stats or `P` for ports. The reply is `J`, an unsigned
+32-bit little-endian byte count and the corresponding JSON document.
+Unknown requests close the stream. A fresh connection reuses the same
+Spinel process. The one-shot commands above remain available.
