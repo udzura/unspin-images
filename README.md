@@ -2,6 +2,28 @@
 
 [unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF と static Tracepoint を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
 
+## Alpine の wget 用 CA ディレクトリを作る
+
+```sh
+./script/build-capath
+ruby test/capath.rb
+```
+
+Ruby（OpenSSL 付き）、curl、tar を使う。初回はゲストと同じ Alpine 3.24.4 aarch64 の
+minirootfs を取得し、SHA-256 を照合する。取得済みのアーカイブは `ALPINE_TARBALL` で指定できる。
+ホストの信頼ストアは参照しない。
+
+`build/capath.cpio` は unspin がカーネルの準備時に initramfs に追記する newc アーカイブ。
+読み取り専用の `/kw/layer` に次のファイルを置く。
+
+- `/usr/lib/unspin/certs/<hash>.<n>` に、元の CA バンドルの各証明書を OpenSSL の subject hash と同一ハッシュ内の連番で格納する。
+- `/usr/local/bin/ssl_client` は BusyBox wget から呼ばれ、検証時に必要な CA だけを検索する設定で Alpine の `/usr/bin/ssl_client` を起動する。
+  既存の `/etc/ssl/certs` も検索する。`SSL_CERT_FILE` または `SSL_CERT_DIR` を指定した場合や、
+  有効な CA バンドルと読み取り専用の Alpine イメージ内のバンドルが一致しない場合は、設定を変更しない。
+
+Alpine の更新時は `kernel/upstream.env` に対応する unkernel の `guest/distro/alpine/pins.sh` を確認し、
+ゲストの `/etc/ssl/cert.pem` との一致と、unspin 側のアーカイブの SHA-256 を検証する。
+
 ## 配布版の Alpine で unspin-agent を試す
 
 [unspin-agent](agent/README.md) は Spinel でコンパイルした AArch64 Linux 用のプログラム。一般ユーザーで `unspin-agent stats` を実行すると、ゲストの CPU、メモリ、プロセス数、通信量、ブロック I/O を JSON で 1 回出力する。`unspin-agent ports` はゲストで待ち受け中の IPv4 TCP アドレスとポートを一覧にする。どちらもカーネルの変更や外部ネットワークは不要。
