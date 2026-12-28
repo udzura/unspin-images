@@ -80,3 +80,38 @@ carry binary stdout and stderr. A final `X` carries two bytes, either
 `0, exit_status` or `1, signal_number`. A `!` frame reports a request or
 launch error. A host that loses the connection after sending a command
 must report the uncertainty to the caller without resending the command.
+
+### Network relay
+
+The controller runs this separate Spinel subcommand as root before
+provisioning a restricted guest. The existing `serve` process continues
+to run as the ordinary guest user.
+
+```sh
+unspin-agent network CONTROL [VIRTUAL_IP PORT ...]
+unspin-agent network-stop CONTROL
+```
+
+Create a private root-owned directory for the absolute Unix socket path
+`CONTROL`. Set up the virtual addresses on `lo` first. The launch command
+returns after binding all listeners and detaching. Stop waits for the relay
+to close every listener and active connection. The controller can then
+remove its temporary addresses and save the guest. Start a new relay after
+resuming, with only the endpoints for that phase.
+
+- Loopback DNS listens on `127.0.0.53:53` over UDP and TCP. Forward queries
+  to host CID 2, vsock port 1053. TCP passes through with DNS length framing.
+  Each UDP datagram gets a separate stream with a two-byte big-endian
+  length in each direction. The host parses the questions and owns all
+  DNS answers. The limit is 4096 bytes per message.
+- Optional TCP listeners use `10.0.2.32` through `10.0.2.254`. Each accepted
+  stream opens CID 2, port 1054. The first six bytes are the virtual IPv4
+  address and TCP port in network byte order. The host must independently
+  authorize that pair. The remaining bytes are the unmodified TCP payload.
+  With restricted slirp, omit the pairs so only DNS runs in the guest.
+
+The Linux socket functions in `network.c` use one poll loop with bounded
+buffers, at most 256 TCP endpoints and 24 simultaneous clients. Four slots
+are reserved for DNS. The inactivity limits are 5 seconds for datagrams
+and 300 seconds for streams. Run `script/smoke --stock --agent` to check
+listener startup and shutdown on the stock guest.
