@@ -1,0 +1,9 @@
+#!/bin/sh
+# Only change defaults for Alpine's wget helper. Respect explicit OpenSSL
+# settings and fall back to the active bundle after an apk or local CA change.
+if [ -z "${SSL_CERT_FILE+x}${SSL_CERT_DIR+x}" ] &&
+   /bin/busybox diff -q /etc/ssl/cert.pem /run/kw-lower/kw/distro/etc/ssl/certs/ca-certificates.crt >/dev/null 2>&1; then
+    export SSL_CERT_FILE=/dev/null
+    export SSL_CERT_DIR=/usr/lib/unspin/certs:/etc/ssl/certs
+fi
+exec /usr/bin/ssl_client "$@"
