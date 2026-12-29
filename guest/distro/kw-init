@@ -1,0 +1,3 @@
+#!/run/kw-lower/bin/busybox sh
+# After pivot_root the base initramfs remains accessible here.
+exec /run/kw-lower/bin/init
