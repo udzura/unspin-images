@@ -2,6 +2,26 @@
 
 [unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF と static Tracepoint を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
 
+## Debian 起動用の共通ファイルを作る
+
+```sh
+./script/build-distro
+ruby test/distro.rb
+```
+
+Ruby だけで `build/distro.cpio` を生成する。unspin はカーネルを準備するとき、
+組み込み Alpine 用の `capath.cpio` と、外部のルートディスク用の `distro.cpio` から
+一方を選び、配布版 initramfs の末尾に追加する。両方とも同じ newc 形式を使う。
+
+- `/usr/local/sbin/kw-init` はルートの切り替え後も見える initramfs の BusyBox で PID 1 を起動する。
+- `/etc/inittab` が共通の rc と net を実行し、コンソールとホストからのコマンド受付を維持する。
+- `/usr/local/sbin/poweroff` は同じ BusyBox の poweroff を指す。
+
+ディスクには動作する `/bin/sh`、一般ユーザー、`/usr/lib/kw-distro` と
+`/usr/lib/kw-image` が必要。識別子を initramfs に入れても、上流の
+[`/init`](https://github.com/pithings/unkernel/blob/8c60aa603a3e57e385b2abc7217702faf9a6cf81/guest/base/initramfs/init#L175-L187)
+は OverlayFS を構成する前にディスクから識別子を読む。VM の起動試験は unspin 側で行う。
+
 ## Alpine の wget 用 CA ディレクトリを作る
 
 ```sh

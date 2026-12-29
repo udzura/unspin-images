@@ -1,0 +1,18 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "digest"
+require "fileutils"
+require_relative "newc"
+
+Dir.chdir(File.expand_path("..", __dir__))
+archive = Newc.archive do |entry|
+  sbin = "kw/layer/usr/local/sbin"
+  entry.call("kw/layer/etc/inittab", 0o100644, File.binread("guest/distro/inittab"))
+  entry.call(sbin, 0o40755)
+  entry.call("#{sbin}/kw-init", 0o100755, File.binread("guest/distro/kw-init"))
+  entry.call("#{sbin}/poweroff", 0o120777, "/run/kw-lower/bin/poweroff")
+end
+FileUtils.mkdir_p("build")
+File.binwrite("build/distro.cpio", archive)
+puts "Built build/distro.cpio (#{Digest::SHA256.hexdigest(archive)})"

@@ -5,6 +5,7 @@ require "digest"
 require "fileutils"
 require "openssl"
 require "tempfile"
+require_relative "newc"
 
 # From guest/distro/alpine/pins.sh at UNKERNEL_COMMIT in kernel/upstream.env.
 # Use the guest roots, never the build machine's OpenSSL trust store.
@@ -46,25 +47,14 @@ module CAPath
     files
   end
 
-  # A second, deterministic newc archive for the read-only /kw/layer.
-  # Fix uid, gid and mtime independently of the host and its cpio tools.
   def self.archive(bundle)
-    bytes = +"".b
-    ino = 0
-    entry = lambda do |name, mode, data = ""|
-      ino += 1
-      fields = [ino, mode, 0, 0, 1, 0, data.bytesize, 0, 0, 0, 0, name.bytesize + 1, 0]
-      bytes << "070701" << ("%08x" * 13 % fields) << name << "\0"
-      bytes << "\0" * (-bytes.bytesize % 4)
-      bytes << data << "\0" * (-data.bytesize % 4)
+    Newc.archive do |entry|
+      dir = "kw/layer/usr/lib/unspin"
+      entry.call(dir, 0o40755)
+      entry.call("#{dir}/certs", 0o40755)
+      roots(bundle).each { |name, pem| entry.call("#{dir}/certs/#{name}", 0o100644, pem) }
+      entry.call("kw/layer/usr/local/bin/ssl_client", 0o100755, File.binread("guest/ssl_client"))
     end
-    dir = "kw/layer/usr/lib/unspin"
-    entry.call(dir, 0o40755)
-    entry.call("#{dir}/certs", 0o40755)
-    roots(bundle).each { |name, pem| entry.call("#{dir}/certs/#{name}", 0o100644, pem) }
-    entry.call("kw/layer/usr/local/bin/ssl_client", 0o100755, File.binread("guest/ssl_client"))
-    entry.call("TRAILER!!!", 0)
-    bytes
   end
 end
 
