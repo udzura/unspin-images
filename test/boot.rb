@@ -60,6 +60,26 @@ def check_ports(vm)
   abort "Missing TCP listeners"
 end
 
+def check_network(vm)
+  # The controller's integration test supplies the host vsock services.
+  # Here exercise the standalone agent and verify the startup/stop barrier.
+  agent = "/tmp/unspin-agent"
+  ctl = "/tmp/relay-test/control"
+  check(vm.exec("mkdir", "-m", "700", "/tmp/relay-test", user: "0"))
+  check(vm.exec("ip", "addr", "add", "10.0.2.32/32", "dev", "lo", user: "0"))
+  check(vm.exec(agent, "network", ctl, "127.0.0.1", "80", user: "0"), 1)
+  check(vm.exec(agent, "network", ctl, user: "user"), 1)
+  2.times do
+    check(vm.exec(agent, "network", ctl, "10.0.2.32", "443", user: "0"))
+    listeners = vm.exec("netstat", "-lnut").stdout
+    abort "missing DNS sockets" unless listeners.scan("127.0.0.53:53 ").length == 2
+    abort "missing TCP relay" unless listeners.include?("10.0.2.32:443 ")
+    check(vm.exec(agent, "network-stop", ctl, user: "0"))
+    listeners = vm.exec("netstat", "-lnut").stdout
+    abort "stale relay" if listeners.include?("10.0.2.32:443 ") || listeners.include?("127.0.0.53:53 ")
+  end
+end
+
 def upload(vm, path, dest)
   check(vm.exec("/bin/sh", "-ec", 'cat > "$1" && chmod 755 "$1"', "upload", dest,
                 user: "0", stdin: File.binread(path)))
@@ -96,6 +116,7 @@ Dir.mktmpdir("verify-", "build") do |dir|
       end
       abort "Guest clock did not advance" unless samples.last.fetch("time_ns") > samples.first.fetch("time_ns")
       check_ports(vm)
+      check_network(vm)
       require_relative "resident"
       check_resident(vm)
       next

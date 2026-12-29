@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require_relative "network"
 require_relative "ports"
 require_relative "stats"
 
@@ -18,7 +19,9 @@ def sample(command)
   end
 end
 
-if ARGV.length == 1 && ARGV[0] == "serve"
+if ARGV.length >= 1 && (ARGV[0] == "network" || ARGV[0] == "network-stop")
+  Network.run
+elsif ARGV.length == 1 && ARGV[0] == "serve"
   abort "cannot start unspin-agent" unless Resident.agent_start == 0
   loop do
     op = Resident.agent_next
@@ -28,5 +31,5 @@ if ARGV.length == 1 && ARGV[0] == "serve"
 elsif ARGV.length == 1 && (ARGV[0] == "stats" || ARGV[0] == "ports")
   puts sample(ARGV[0])
 else
-  abort "usage: unspin-agent stats|ports|serve"
+  abort "usage: unspin-agent stats|ports|serve|network|network-stop"
 end
