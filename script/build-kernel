@@ -23,5 +23,6 @@ mkdir -p dist
 cp "$out/.config" dist/kernel.config
 cp "$out/vmlinux32.wasm" dist/
 guest_cc=("$ZIG" cc -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s)
-"${guest_cc[@]}" test/bpf.c test/connect4.c test/raw_tp.c test/kprobe_multi.c -o dist/bpf-check
+"${guest_cc[@]}" test/bpf.c test/connect4.c test/raw_tp.c test/kprobe_multi.c \
+  test/probe_read.c -o dist/bpf-check
 "${guest_cc[@]}" test/io-check.c -o dist/io-check

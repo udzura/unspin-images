@@ -39,6 +39,7 @@ test "$("$probe" read "$counter")" = 45
 echo "bpffs: two writes increased counter from 43 to 45"
 
 "$probe" kprobe-multi
+"$probe" probe-read
 rm "$counter"
 if "$probe" read "$counter" 2>/dev/null; then
     echo "map still accessible after unlink" >&2
