@@ -3,3 +3,4 @@
 0003-wasm-bpf-raw-tracepoints.patch
 0004-wasm-bpf-kprobe-multi.patch
 0005-wasm-bpf-probe-read.patch
+0006-wasm-bpf-tracepoint-load.patch
