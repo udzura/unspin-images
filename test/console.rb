@@ -20,7 +20,7 @@ def guest_console(host, variant:)
     else
       stock = variant == "stock"
       puts "  sudo /tmp/bpf-check#{stock ? '    # ENOSYS' : ''}\r"
-      puts "  sudo /tmp/bpf-demo     # map、cgroup/connect4、raw_tp/sys_enter を検証\r" unless stock
+      puts "  sudo /tmp/bpf-demo     # map、cgroup/connect4、6 種の raw tracepoint を検証\r" unless stock
     end
     STDOUT.write("\r\n", prompt)
 

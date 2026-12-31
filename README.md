@@ -175,7 +175,7 @@ Alpine のプロンプトが出たら、ゲスト内で次を実行する。
 sudo /tmp/bpf-demo
 ```
 
-初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否して `43`、続いて `raw_tp/sys_enter` で `write(2)` を 2 回数えて `45` になる。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
+初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否して `43`、続いて `raw_tp/sys_enter` で `write(2)` を 2 回数えて `45` になる。残りの 5 種の raw tracepoint は一時 map で検証する。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
 
 **Ctrl+]** で一時 VM を停止し、ホストに戻る。ゲスト内の変更は残らない。配布版と比較する場合は `./script/smoke --stock --console` で起動し、`sudo /tmp/bpf-check` を実行する。配布版には `/tmp/bpf-demo` を転送しない。
 
@@ -209,21 +209,34 @@ sudo umount /sys/fs/bpf
 
 同じパスへの再登録は失敗し、既存の値は残る。pin を削除すると、そのパスでは取得できなくなる。
 
-### raw_tp/sys_enter の動作確認
+### raw tracepoint で観測できるイベント
 
-[raw-tp](test/raw_tp.c) は `BPF_PROG_TYPE_RAW_TRACEPOINT` のプログラムをロードし、`BPF_RAW_TRACEPOINT_OPEN` に `sys_enter` を指定して実際のシステムコールを観測する。ゲスト全体で発火するため、`bpf_get_current_pid_tgid()` の下位 32 ビットで検査スレッドに絞り、`args[1]` が `__NR_write` のときだけ map のキー 0 を 1 増やす。
+[カーネルパッチ](kernel/patches/0003-wasm-bpf-raw-tracepoints.patch) と [対象の一覧](kernel/bpf/wasm_raw_tp.c) を使い、`CONFIG_WASM_BPF_RAW_TRACEPOINTS=y`、`CONFIG_BPF_EVENTS` 無効で次の 6 種を公開する。[ゲストの検査プログラム](test/raw_tp.c) は `BPF_PROG_TYPE_RAW_TRACEPOINT` でロードし、`BPF_RAW_TRACEPOINT_OPEN` には `raw_tp/` を除いた名前を渡す。
 
-| 検査スレッドの操作 | カウンターの増分 |
-| --- | ---: |
-| アタッチ前に `/dev/null` へ write | 0 |
-| アタッチ後にプログラム FD を閉じ、同じ write を実行 | +1 |
-| `/dev/null` から read | 0 |
-| 無効な FD へ write して `EBADF` | +1 |
-| リンク FD を閉じてから `/dev/null` へ write | 0 |
+| 名前 | `args[0]` | `args[1]` | `args[2]` | ゲストでの検査 |
+| --- | --- | --- | --- | --- |
+| `sys_enter` | `pt_regs *` | syscall 番号 | — | 成功・失敗した write を各 1 回数え、read は除外 |
+| `sys_exit` | `pt_regs *` | 戻り値 | — | 無効な FD への write で `-EBADF` を確認 |
+| `sched_process_exec` | `task_struct *` | `old_pid` | `linux_binprm *` | 子プロセスが `/bin/true` を実行し、元の PID が一致 |
+| `sched_process_exit` | `task_struct *` | `group_dead` | — | 同じ子の終了時に `group_dead == 1` |
+| `inet_sock_set_state` | `const sock *` | 遷移前の状態 | 遷移後の状態 | ループバックで listen して `TCP_LISTEN` に遷移 |
+| `block_rq_complete` | `request *` | 完了ステータス | 完了バイト数 | 読み取り専用の `/dev/wda` から `O_DIRECT` で 4 KiB 読み、成功した完了を確認 |
 
-入口で数えるため、失敗した write も含む。ロード時には sleepable な raw tracepoint、書き込み可能な raw tracepoint、通常の tracepoint が `EINVAL` で拒否されることを検査する。アタッチ時には対象外の `sys_exit` が `ENOENT`、3 番目の引数 `args[2]` を読むプログラムが `EINVAL` となることも検査する。
+イベントはゲスト全体で発火する。ブロック I/O 以外は `bpf_get_current_pid_tgid()` の下位 32 ビットで対象スレッドに絞る。ブロック I/O は別のタスクで完了することもあるので、ゲスト全体で該当する完了が 1 回以上あることを検査する。
 
-[カーネルパッチ](kernel/patches/0003-wasm-bpf-sys-enter.patch) は `CONFIG_WASM_BPF_SYS_ENTER=y` で `sys_enter` だけを公開する。コンテキストは読み取り専用で、`args[0]` は `struct pt_regs *`、`args[1]` はシステムコール番号。sleepable プログラム、レジスタの参照先を読む helper、通常の `tracepoint/` は未対応。利用できる helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
+`raw-tp PATH` は `sys_enter` の write だけを PATH の map に加算する。他の 5 種は一時 map の別々のキーを使う。`sys_enter` のリンクを閉じた後も `sys_exit` で戻り値を数えられ、両方を閉じるとカウントが止まる。`sys_exit` に syscall 番号は含まれない。番号と戻り値を対応付けるには、入口の番号を TID ごとに保存する。
+
+コンテキストは読み取り専用。ポインタは値として渡され、参照先を読む helper は使えない。対応 helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
+
+ロード時には sleepable な raw tracepoint、書き込み可能な raw tracepoint、通常の tracepoint を `EINVAL` で拒否する。一覧にない `sched_switch` へのアタッチは `ENOENT` で失敗する。引数が 2 個のイベントで `args[2]`、3 個のイベントで `args[3]` を読むプログラムはアタッチ時に `EINVAL` で拒否される。
+
+### 対象を追加する
+
+1. 固定版 Linux の `include/trace/events/` で `TP_PROTO` と引数順を確認する。対象の tracepoint がカーネルに組み込まれ、実際に発火する構成か確認する。
+2. [wasm_raw_tp.c](kernel/bpf/wasm_raw_tp.c) に必要なヘッダーを含め、`WASM_RAW_TRACEPOINTS(X)` に名前、宣言、BPF に渡す値の順で 1 項目を追加する。例えば `sys_exit` の定義は `X(sys_exit, TP_PROTO(struct pt_regs *regs, long ret), (unsigned long)regs, ret)`。ポインタは `unsigned long` に変換し、64 ビット未満の整数は元の幅の符号なし型にしてから渡す。
+3. [raw_tp.c](test/raw_tp.c) の一覧と発火テストを追加し、`./script/lima-build` と `./script/smoke` を実行する。
+
+一覧から各コールバックと登録表を生成する。コールバックの型、引数の個数、12 引数の上限をコンパイル時に検査する。値の順序や意味はゲストで検査する。既存の static tracepoint に対応する場合、個別の登録・解除処理やパッチの行数の編集は不要。対象の変更にはカーネルの再ビルドとゲストの再起動が必要になる。
 
 ## macOS からビルドする
 
@@ -248,17 +261,17 @@ limactl stop unspin-images
 
 ## カーネルと成果物
 
-- [追加パッチの一覧](kernel/patches/series) は上流パッチの適用後、ビルド ID の計算前に適用する。`CONFIG_WASM_STATIC_TRACEPOINTS=y` が `TRACEPOINTS` を選択し、カーネル内の C コールバックを有効にする。`raw_tp/sys_enter` はこのコールバックと既存の BPF リンク管理を使う。ftrace、perf は使わず、ビルド時に `CONFIG_BPF_EVENTS` が無効なことを検査する。
+- [追加パッチの一覧](kernel/patches/series) は上流パッチの適用後、ビルド ID の計算前に適用する。`CONFIG_WASM_STATIC_TRACEPOINTS=y` が `TRACEPOINTS` を選択し、カーネル内の C コールバックを有効にする。6 種の raw tracepoint はこのコールバックと既存の BPF リンク管理を使う。ftrace、perf は使わず、ビルド時に `CONFIG_BPF_EVENTS` が無効なことを検査する。
 - `script/prepare-linux` は前回適用したパッチ列を `build/unspin-linux.patch` に保存する。再ビルドでは同じ変更を重ねず、パッチ列が変わったときは前回分を戻してから適用する。
 - [unkernel の固定リビジョン](https://github.com/pithings/unkernel/tree/8c60aa603a3e57e385b2abc7217702faf9a6cf81) の Linux 7.3.8 とパッチ一式を使用する。上流の `kw_defconfig` に [kernel/ebpf.config](kernel/ebpf.config) を重ね、ビルド後にも全項目が反映されたことを検査する。非特権ユーザーの BPF はデフォルトで無効にする。
 - Ubuntu の LLVM 22 を使い、上流のパッチを当てた LLD を単独でビルドする。kwemu は Zig 0.16.0 でコンパイルし、上流の `kernel/build.sh kernel` で Wasm を生成する。
 - `dist/vmlinux32.wasm` に配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-`raw_tp/sys_enter` と I/O ドライバを含む Wasm は 12,267,090 バイト（追加前から 2,495 バイト増）。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
+6 種の raw tracepoint と I/O ドライバを含む Wasm は 12,267,784 バイト。`sys_enter` のみの版から 694 バイト増えた。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
 
 ```text
-f5321e5f6d9a799576388520c86029c08bcfc26079aadb7c01c3561fe559a16d  unkernel.wasm
+54ae9fef716380560ee82503b1e9b7a6e178cdf5c0afbd7cb07bf59a3ddb4bdd  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）
