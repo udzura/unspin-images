@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 int check_connect4(int counter);
+int check_raw_tp(int counter);
 
 static int create_map(void)
 {
@@ -89,8 +90,9 @@ int main(int argc, char **argv)
     int read_map = argc == 3 && !strcmp(argv[1], "read");
     int write_map = argc == 4 && !strcmp(argv[1], "write");
     int connect4 = argc == 3 && !strcmp(argv[1], "connect4");
-    if (argc != 1 && !pin && !read_map && !write_map && !connect4) {
-        fputs("usage: bpf-check [pin PATH | read PATH | write PATH VALUE | connect4 PATH]\n", stderr);
+    int raw_tp = argc == 3 && !strcmp(argv[1], "raw-tp");
+    if (argc != 1 && !pin && !read_map && !write_map && !connect4 && !raw_tp) {
+        fputs("usage: bpf-check [pin PATH | read PATH | write PATH VALUE | connect4 PATH | raw-tp PATH]\n", stderr);
         return 2;
     }
 
@@ -110,6 +112,8 @@ int main(int argc, char **argv)
         }
     } else if (connect4) {
         status = check_connect4(fd);
+    } else if (raw_tp) {
+        status = check_raw_tp(fd);
     } else if (!create) {
         status = access_value(fd, write_map ? argv[3] : NULL);
     }

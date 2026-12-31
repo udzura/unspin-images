@@ -1,0 +1,203 @@
+Subject: [PATCH] wasm: run raw sys_enter BPF programs without BPF_EVENTS
+
+Keep the regular verifier, interpreter and raw tracepoint link lifecycle.
+Expose only the built-in sys_enter tracepoint and a small helper set.
+The event is permanent, so the existing bpf_put_raw_tracepoint stub suffices.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -11,2 +11,10 @@ config WASM_STATIC_TRACEPOINTS
+
++config WASM_BPF_SYS_ENTER
++	bool "BPF raw tracepoint for sys_enter"
++	depends on WASM_STATIC_TRACEPOINTS && HAVE_SYSCALL_TRACEPOINTS
++	depends on BPF_SYSCALL && !BPF_EVENTS
++	help
++	  Allow read-only, non-sleepable raw tracepoint programs on the
++	  sys_enter tracepoint without perf events or the event tracer.
++
+ #
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -43,5 +43,9 @@
+ BPF_PROG_TYPE(BPF_PROG_TYPE_PERF_EVENT, perf_event,
+-	      struct bpf_perf_event_data, struct bpf_perf_event_data_kern)
+-BPF_PROG_TYPE(BPF_PROG_TYPE_RAW_TRACEPOINT, raw_tracepoint,
+-	      struct bpf_raw_tracepoint_args, u64)
++	      struct bpf_perf_event_data, struct bpf_perf_event_data_kern)
++#endif
++#if defined(CONFIG_BPF_EVENTS) || defined(CONFIG_WASM_BPF_SYS_ENTER)
++BPF_PROG_TYPE(BPF_PROG_TYPE_RAW_TRACEPOINT, raw_tracepoint,
++	      struct bpf_raw_tracepoint_args, u64)
++#endif
++#ifdef CONFIG_BPF_EVENTS
+ BPF_PROG_TYPE(BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE, raw_tracepoint_writable,
+diff --git a/include/linux/trace_events.h b/include/linux/trace_events.h
+--- a/include/linux/trace_events.h
++++ b/include/linux/trace_events.h
+@@ -779,2 +779,23 @@ trace_trigger_soft_disabled(struct trace_event_file *file)
+
++struct bpf_raw_tp_link;
++#if defined(CONFIG_BPF_EVENTS) || defined(CONFIG_WASM_BPF_SYS_ENTER)
++int bpf_probe_register(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link);
++int bpf_probe_unregister(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link);
++
++struct bpf_raw_event_map *bpf_get_raw_tracepoint(const char *name);
++#else
++static inline int bpf_probe_register(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link)
++{
++	return -EOPNOTSUPP;
++}
++static inline int bpf_probe_unregister(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link)
++{
++	return -EOPNOTSUPP;
++}
++static inline struct bpf_raw_event_map *bpf_get_raw_tracepoint(const char *name)
++{
++	return NULL;
++}
++#endif
++
+ #ifdef CONFIG_BPF_EVENTS
+@@ -786,7 +807,2 @@ int perf_event_query_prog_array(struct perf_event *event, void __user *info);
+
+-struct bpf_raw_tp_link;
+-int bpf_probe_register(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link);
+-int bpf_probe_unregister(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link);
+-
+-struct bpf_raw_event_map *bpf_get_raw_tracepoint(const char *name);
+ void bpf_put_raw_tracepoint(struct bpf_raw_event_map *btp);
+@@ -823,15 +839,2 @@ perf_event_query_prog_array(struct perf_event *event, void __user *info)
+ }
+-struct bpf_raw_tp_link;
+-static inline int bpf_probe_register(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link)
+-{
+-	return -EOPNOTSUPP;
+-}
+-static inline int bpf_probe_unregister(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link)
+-{
+-	return -EOPNOTSUPP;
+-}
+-static inline struct bpf_raw_event_map *bpf_get_raw_tracepoint(const char *name)
+-{
+-	return NULL;
+-}
+ static inline void bpf_put_raw_tracepoint(struct bpf_raw_event_map *btp)
+diff --git a/kernel/bpf/Makefile b/kernel/bpf/Makefile
+--- a/kernel/bpf/Makefile
++++ b/kernel/bpf/Makefile
+@@ -8,2 +8,3 @@ CFLAGS_core.o += -Wno-override-init $(cflags-nogcse-yy)
+ obj-$(CONFIG_BPF_CGDEV_ONLY) += cgdev.o
++obj-$(CONFIG_WASM_BPF_SYS_ENTER) += wasm_sys_enter.o
+
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -20797,6 +20797,6 @@ static bool can_be_sleepable(struct bpf_prog *prog)
+
+-	return prog->type == BPF_PROG_TYPE_KPROBE /* only for uprobes */ ||
+-	       prog->type == BPF_PROG_TYPE_STRUCT_OPS ||
+-	       prog->type == BPF_PROG_TYPE_RAW_TRACEPOINT ||
+-	       prog->type == BPF_PROG_TYPE_TRACEPOINT;
++	return prog->type == BPF_PROG_TYPE_KPROBE /* only for uprobes */ ||
++	       prog->type == BPF_PROG_TYPE_STRUCT_OPS ||
++	       (IS_ENABLED(CONFIG_BPF_EVENTS) && prog->type == BPF_PROG_TYPE_RAW_TRACEPOINT) ||
++	       prog->type == BPF_PROG_TYPE_TRACEPOINT;
+ }
+diff --git a/kernel/bpf/wasm_sys_enter.c b/kernel/bpf/wasm_sys_enter.c
+new file mode 100644
+--- /dev/null
++++ b/kernel/bpf/wasm_sys_enter.c
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0
++/* A single built-in raw tracepoint, using the regular BPF raw link lifetime. */
++#include <linux/bpf.h>
++#include <linux/filter.h>
++#include <linux/trace_events.h>
++#include <trace/events/syscalls.h>
++
++static const struct bpf_func_proto *
++sys_enter_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
++{
++	switch (id) {
++	case BPF_FUNC_map_lookup_elem:
++	case BPF_FUNC_map_update_elem:
++	case BPF_FUNC_map_delete_elem:
++	case BPF_FUNC_get_current_pid_tgid:
++	case BPF_FUNC_get_current_uid_gid:
++	case BPF_FUNC_ktime_get_ns:
++		return bpf_base_func_proto(id, prog);
++	default:
++		return NULL;
++	}
++}
++
++static bool raw_tp_valid_access(int off, int size, enum bpf_access_type type,
++				const struct bpf_prog *prog,
++				struct bpf_insn_access_aux *info)
++{
++	return bpf_tracing_ctx_access(off, size, type);
++}
++
++const struct bpf_verifier_ops raw_tracepoint_verifier_ops = {
++	.get_func_proto = sys_enter_func_proto,
++	.is_valid_access = raw_tp_valid_access,
++};
++
++const struct bpf_prog_ops raw_tracepoint_prog_ops = {
++#ifdef CONFIG_NET
++	.test_run = bpf_prog_test_run_raw_tp,
++#endif
++};
++
++/* Match __bpf_trace_run() for non-sleepable programs. The syscall tracepoint
++ * holds RCU Tasks Trace for the link; map access also needs ordinary RCU.
++ */
++static void on_sys_enter(void *data, struct pt_regs *regs, long id)
++{
++	struct bpf_raw_tp_link *link = data;
++	struct bpf_prog *prog = link->link.prog;
++	struct bpf_trace_run_ctx ctx = { .bpf_cookie = link->cookie };
++	struct bpf_run_ctx *old;
++	u64 args[] = { (unsigned long)regs, id };
++
++	rcu_read_lock_dont_migrate();
++	if (unlikely(!bpf_prog_get_recursion_context(prog))) {
++		bpf_prog_inc_misses_counter(prog);
++		goto out;
++	}
++	old = bpf_set_run_ctx(&ctx.run_ctx);
++	bpf_prog_run(prog, args);
++	bpf_reset_run_ctx(old);
++out:
++	bpf_prog_put_recursion_context(prog);
++	rcu_read_unlock_migrate();
++}
++
++static struct bpf_raw_event_map sys_enter = {
++	.tp = &__tracepoint_sys_enter,
++	.bpf_func = on_sys_enter,
++	.num_args = 2,
++};
++
++struct bpf_raw_event_map *bpf_get_raw_tracepoint(const char *name)
++{
++	return !strcmp(name, sys_enter.tp->name) ? &sys_enter : NULL;
++}
++
++int bpf_probe_register(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link)
++{
++	struct bpf_prog_aux *aux = link->link.prog->aux;
++
++	/* The verifier only learns the concrete tracepoint at attach time. */
++	if (aux->max_ctx_offset > btp->num_args * sizeof(u64) || aux->max_tp_access)
++		return -EINVAL;
++	return register_trace_sys_enter(on_sys_enter, link);
++}
++
++int bpf_probe_unregister(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *link)
++{
++	return unregister_trace_sys_enter(on_sys_enter, link);
++}
