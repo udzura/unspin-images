@@ -221,7 +221,7 @@ sudo umount /sys/fs/bpf
 | 無効な FD へ write して `EBADF` | +1 |
 | リンク FD を閉じてから `/dev/null` へ write | 0 |
 
-入口で数えるため、失敗した write も含む。対象外の `sys_exit` は `ENOENT`、3 番目の引数 `args[2]` を読むプログラムはアタッチ時に `EINVAL` となることも検査する。
+入口で数えるため、失敗した write も含む。ロード時には sleepable な raw tracepoint、書き込み可能な raw tracepoint、通常の tracepoint が `EINVAL` で拒否されることを検査する。アタッチ時には対象外の `sys_exit` が `ENOENT`、3 番目の引数 `args[2]` を読むプログラムが `EINVAL` となることも検査する。
 
 [カーネルパッチ](kernel/patches/0003-wasm-bpf-sys-enter.patch) は `CONFIG_WASM_BPF_SYS_ENTER=y` で `sys_enter` だけを公開する。コンテキストは読み取り専用で、`args[0]` は `struct pt_regs *`、`args[1]` はシステムコール番号。sleepable プログラム、レジスタの参照先を読む helper、通常の `tracepoint/` は未対応。利用できる helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
 

@@ -8,6 +8,25 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+static void expect_load_rejected(enum bpf_prog_type type, uint32_t flags)
+{
+    // Return zero without touching the context or calling any helper.
+    struct bpf_insn program[] = {
+        { BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0 },
+        { BPF_JMP | BPF_EXIT, 0, 0, 0, 0 },
+    };
+    union bpf_attr attr = {
+        .prog_type = type, .prog_flags = flags,
+        .insn_cnt = sizeof(program) / sizeof(program[0]),
+        .insns = (uintptr_t)program,
+        .license = (uintptr_t)"GPL",
+    };
+    if (syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr)) >= 0)
+        errx(1, "unexpected BPF_PROG_LOAD success for type %u flags %#x", type, flags);
+    if (errno != EINVAL)
+        err(1, "expected EINVAL for type %u flags %#x", type, flags);
+}
+
 static int load_counter(int counter, int offset)
 {
     // sys_enter args[1] is the syscall number. The low half of pid_tgid is the TID.
@@ -76,6 +95,11 @@ static void check_write(int sink, int counter, uint64_t expected)
 
 int check_raw_tp(int counter)
 {
+    expect_load_rejected(BPF_PROG_TYPE_RAW_TRACEPOINT, BPF_F_SLEEPABLE);
+    expect_load_rejected(BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE, 0);
+    expect_load_rejected(BPF_PROG_TYPE_TRACEPOINT, 0);
+    puts("BPF_PROG_LOAD: rejected sleepable raw_tp, writable raw_tp and regular tracepoint");
+
     // The name and argument count become known at attach time.
     int bad = load_counter(counter, 16);
     if (attach(bad, "sys_enter") >= 0) errx(1, "sys_enter accepted args[2]");
