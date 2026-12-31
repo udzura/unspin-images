@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Optional guest test. Use stock Alpine/aarch64 archives and the builder's
+# compiler runtime for the outlined AArch64 atomics used by libbpf.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $(uname -sm) == "Linux aarch64" ]] || { echo "Run in the arm64 Linux builder" >&2; exit 1; }
+zig=$(script/zig)
+dir=$PWD/build/ringbuf-libbpf
+mkdir -p "$dir" dist
+(
+  cd "$dir"
+  unpack() {
+    local apk=$1.apk
+    if [[ ! -f $apk ]]; then
+      curl -fLsS --retry 3 "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/$apk" -o "$apk.tmp"
+      mv "$apk.tmp" "$apk"
+    fi
+    echo "$2  $apk" | sha256sum -c -
+    tar --ignore-zeros --warning=no-unknown-keyword -xzf "$apk" --wildcards 'usr/lib/*.a' "${@:3}"
+  }
+  unpack libbpf-dev-1.5.1-r0 97d0101fc216f56048f7e744d21a1a792cb1550972d315825f9df92d85de6593 usr/include/bpf
+  unpack elfutils-dev-0.193-r0 af022f801ee97602e08222d35980bf98bef5fb9d96d08d8ce067eaff20d5f51a
+  unpack zlib-static-1.4-r0 7b229b84708116c36942e9df6674d3cf5bef4380f678022e62d58ca8813dd362
+  unpack zstd-static-1.6.0-r1 9d4bb0eadc203fad403f2f0c7f017328aca9c22bfabed78fb49f0274993ca8b8
+)
+clang-22 -target bpfel -O2 -g -Wall -Wextra -Werror -I"$dir/usr/include" \
+  -I"/usr/include/$(gcc -dumpmachine)" -c test/ringbuf.bpf.c -o "$dir/ringbuf.bpf.o"
+"$zig" cc -std=gnu23 --embed-dir="$dir" -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s \
+  -I"$dir/usr/include" test/ringbuf_libbpf.c -L"$dir/usr/lib" \
+  -lbpf -lz -lelf -lzstd "$(gcc -print-libgcc-file-name)" -o dist/ringbuf-libbpf

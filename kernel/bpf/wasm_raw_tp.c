@@ -83,6 +83,9 @@ raw_tp_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
 		return security_locked_down(LOCKDOWN_BPF_READ_KERNEL) < 0 ?
 		       NULL : &wasm_probe_read_kernel_proto;
 #endif
+#ifdef CONFIG_WASM_BPF_RINGBUF
+	case BPF_FUNC_ringbuf_output:
+#endif
 	case BPF_FUNC_map_lookup_elem:
 	case BPF_FUNC_map_update_elem:
 	case BPF_FUNC_map_delete_elem:

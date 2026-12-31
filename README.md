@@ -226,7 +226,7 @@ sudo umount /sys/fs/bpf
 
 `raw-tp PATH` は `sys_enter` の write だけを PATH の map に加算する。他のイベントは一時 map の別々のキーを使う。`sys_enter` のリンクを閉じた後も `sys_exit` で戻り値を数えられ、両方を閉じるとカウントが止まる。`sys_exit` に syscall 番号は含まれない。番号と戻り値を対応付けるには、入口の番号を TID ごとに保存する。
 
-コンテキストは読み取り専用。引数のポインタは値として渡される。下記の probe read に加えて使える helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
+コンテキストは読み取り専用。引数のポインタは値として渡される。下記の probe read と [`bpf_ringbuf_output`](#bpf-ringbuf-で-syscall-を受信する) に加えて使える helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
 
 ロード時には sleepable な raw tracepoint と tracepoint、書き込み可能な raw tracepoint、perf event プログラムを `EINVAL` で拒否する。一覧にない `sched_switch` へのアタッチは `ENOENT` で失敗する。各イベントの引数が N 個のとき、`args[N]` を読むプログラムはアタッチ時に `EINVAL` で拒否される。
 
@@ -322,6 +322,30 @@ libbpf 1.5.1 の `bpf_object__load()` は、通常の tracepoint プログラム
 
 計装済みの成果物は一時 export を取り除いた `dist/unkernel.wasm`。変換後の構造と二重適用の拒否はビルド後に `node --test test/wasm-probes.mjs` で確認できる。対象を増やすときは `WASM_FUNCTIONS`、変換処理の `targets`、ゲストと変換処理のテストを更新して再ビルドする。
 
+### BPF ringbuf で syscall を受信する
+
+[ringbuf パッチ](kernel/patches/0007-wasm-bpf-ringbuf.patch) は `CONFIG_WASM_BPF_RINGBUF=y` で、`BPF_MAP_TYPE_RINGBUF` の作成とゲストでの共有 mmap を有効にする。`max_entries` は 4、8、16、32、64 KiB のいずれかで、`map_flags` は 0。ユーザー空間から送信する `BPF_MAP_TYPE_USER_RINGBUF` と上書きモードには対応しない。
+
+`CONFIG_VMALLOC_FLAT` ではカーネル内に同じページを二重マップできない。そこで容量 N に対して連続した 2N バイトと管理用ページを確保し、末尾をまたぐレコードのはみ出した部分を公開前に先頭へコピーする。ゲストには先頭 N バイトを 2 回連続してマップする。書き込めるのは読み取り位置を表す 1 ページだけ。
+
+`./script/smoke` またはゲスト内の `sudo /tmp/bpf-check ringbuf` で [mmap の検査](test/ringbuf.c) を実行する。ゲストの `/proc/self/pagemap` で対応するページの物理ページ番号を比較し、部分マップ、範囲外の拒否、書き込み制限も検査する。
+
+#### 無改造の libbpf 1.5.1 でイベントを受信する
+
+[送信側](test/ringbuf.bpf.c) は `SEC("raw_tp/sys_enter")` で `ctx->args[1]` の syscall 番号を読み、指定した TID の `getpid` と `gettid` だけを選ぶ。`bpf_ringbuf_output(&events, &event, sizeof(event), 0)` で [16 バイトのイベント](test/ringbuf_event.h) を送る。raw tracepoint と kprobe.multi は同じ helper 一覧を使う。ここで検証するアタッチ先は `raw_tp/sys_enter`。
+
+ホストで `./script/lima-build` を実行した後、arm64 の Lima ビルダーを起動したまま次を実行する。[ビルドスクリプト](script/build-ringbuf-libbpf) は Clang 22 が出力した BPF ELF を [受信側](test/ringbuf_libbpf.c) に埋め込み、SHA-256 を確認した Alpine 版 libbpf を静的リンクする。通常の `./script/smoke` は libbpf 不要の mmap 検査までを実行する。
+
+```sh
+limactl shell --workdir=/tmp unspin-images bash -ec 'cd ~/unspin-images && ./script/build-ringbuf-libbpf'
+limactl copy unspin-images:unspin-images/dist/ringbuf-libbpf build/ringbuf-libbpf
+RINGBUF_LIBBPF_CHECK=build/ringbuf-libbpf ./script/smoke
+```
+
+5 種類の容量で空のリングを検査した後、`bpf_object__open_mem()`、`bpf_object__load()` で ELF をロードし、`ring_buffer__new()` と `bpf_program__attach()` で受信を開始する。4 KiB のリングに対して `getpid` と `gettid` を交互に計 384 回呼び、32 件ずつ `ring_buffer__consume()` で読み出す。
+
+ヘッダー込みで 1 件 24 バイトなので、171 件目と 342 件目はリングの末尾をまたぐ。全件の PID・TID・syscall 番号・順序と、読み書き位置がともに 9,216 バイトに達したことを検査する。対象外の呼び出しとデタッチ後のイベントは受信しない。待機中の `ring_buffer__poll()` への通知は未検証。
+
 ## macOS からビルドする
 
 Linux のソースツリーはファイル名の大文字小文字を区別する必要があるため、Lima の Ubuntu VM 内に置く。ホスト側では Lima、Git、Node.js 26 と配布版のイメージを使用する。初回は次の手順で専用 VM を作成する。
@@ -352,10 +376,10 @@ limactl stop unspin-images
 - `dist/vmlinux32.wasm` を計装してから、配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-上記の設定でビルドした Wasm は 12,273,696 バイト。通常の tracepoint のロードに対応する前の 12,273,447 バイトから 249 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
+上記の設定でビルドした Wasm は 12,274,036 バイト。`bpf_ringbuf_output` を追加する前の 12,274,018 バイトから 18 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
 
 ```text
-3b2467e077003d66f3df2a6a0a4e78283c4629dde255b5a24f0420f181f3a67e  unkernel.wasm
+75cbe14036aca2254a4a427a51e0224ab3d0ea3ff393606458e9df90016752d6  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）

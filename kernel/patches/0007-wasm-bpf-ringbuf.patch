@@ -1,0 +1,132 @@
+Subject: [PATCH] wasm: support small BPF ring buffers with VMALLOC_FLAT
+
+Keep a contiguous spill area for kernel writers and copy wrapped bytes
+before publishing a sample. Only the guest MMU maps the data pages twice.
+Limit this to normal kernel producers and account for the extra pages.
+
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -103,2 +103,13 @@ static struct bpf_ringbuf *bpf_ringbuf_area_alloc(size_t data_sz, int numa_node)
+-	int i;
++	int i;
++
++	if (IS_ENABLED(CONFIG_WASM_BPF_RINGBUF)) {
++		/* No kernel aliases under VMALLOC_FLAT. Reserve a contiguous
++		 * second half for samples that run past the end of the ring.
++		 */
++		nr_pages += nr_data_pages;
++		rb = alloc_pages_exact((size_t)nr_pages << PAGE_SHIFT, flags);
++		if (rb)
++			rb->nr_pages = nr_pages;
++		return rb;
++	}
+
+@@ -211,2 +222,10 @@ static struct bpf_map *ringbuf_map_alloc(union bpf_attr *attr)
+-		return ERR_PTR(-EINVAL);
++		return ERR_PTR(-EINVAL);
++
++	if (IS_ENABLED(CONFIG_WASM_BPF_RINGBUF)) {
++		if (attr->map_type != BPF_MAP_TYPE_RINGBUF || attr->map_flags)
++			return ERR_PTR(-EOPNOTSUPP);
++		/* Bound the contiguous allocation including its spill area. */
++		if (attr->max_entries > 16 * PAGE_SIZE)
++			return ERR_PTR(-E2BIG);
++	}
+
+@@ -230,2 +249,7 @@ static void bpf_ringbuf_free(struct bpf_ringbuf *rb)
+-	irq_work_sync(&rb->work);
++	irq_work_sync(&rb->work);
++
++	if (IS_ENABLED(CONFIG_WASM_BPF_RINGBUF)) {
++		free_pages_exact(rb, (size_t)rb->nr_pages << PAGE_SHIFT);
++		return;
++	}
+
+@@ -274,2 +298,34 @@ static int ringbuf_map_get_next_key(struct bpf_map *map, void *key,
+
++/* The guest MMU can alias pages even though the kernel cannot. Map the
++ * position pages followed by two views of the first half of rb->data.
++ * VMALLOC_FLAT leaves bounds checks to the caller.
++ */
++static int ringbuf_mmap_flat(struct bpf_ringbuf *rb, struct vm_area_struct *vma)
++{
++	unsigned long data_pages = (rb->mask + 1) >> PAGE_SHIFT;
++	unsigned long end = RINGBUF_POS_PAGES + 2 * data_pages;
++	unsigned long off = vma->vm_pgoff, count = vma_pages(vma);
++	unsigned long addr = vma->vm_start;
++
++	if (off >= end || count > end - off)
++		return -EINVAL;
++
++	while (count) {
++		unsigned long nr;
++		int err;
++
++		if (off >= RINGBUF_POS_PAGES + data_pages)
++			off -= data_pages;
++		nr = min(count, RINGBUF_POS_PAGES + data_pages - off);
++		err = remap_vmalloc_range_partial(vma, addr, rb,
++						 RINGBUF_PGOFF + off, nr << PAGE_SHIFT);
++		if (err)
++			return err;
++		addr += nr << PAGE_SHIFT;
++		off += nr;
++		count -= nr;
++	}
++	return 0;
++}
++
+ static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma)
+@@ -285,5 +341,7 @@ static int ringbuf_map_mmap_kern(struct bpf_map *map, struct vm_area_struct *vma)
+-	}
+-	/* remap_vmalloc_range() checks size and offset constraints */
+-	return remap_vmalloc_range(vma, rb_map->rb,
+-				   vma->vm_pgoff + RINGBUF_PGOFF);
++	}
++	if (IS_ENABLED(CONFIG_WASM_BPF_RINGBUF))
++		return ringbuf_mmap_flat(rb_map->rb, vma);
++	/* remap_vmalloc_range() checks size and offset constraints */
++	return remap_vmalloc_range(vma, rb_map->rb,
++				   vma->vm_pgoff + RINGBUF_PGOFF);
+ }
+@@ -370,6 +428,8 @@ static u64 ringbuf_map_mem_usage(const struct bpf_map *map)
+-	usage += (u64)rb->nr_pages << PAGE_SHIFT;
+-	nr_meta_pages = RINGBUF_NR_META_PAGES;
+-	nr_data_pages = map->max_entries >> PAGE_SHIFT;
+-	usage += (nr_meta_pages + 2 * nr_data_pages) * sizeof(struct page *);
+-	return usage;
++	usage += (u64)rb->nr_pages << PAGE_SHIFT;
++	if (IS_ENABLED(CONFIG_WASM_BPF_RINGBUF))
++		return usage;
++	nr_meta_pages = RINGBUF_NR_META_PAGES;
++	nr_data_pages = map->max_entries >> PAGE_SHIFT;
++	usage += (nr_meta_pages + 2 * nr_data_pages) * sizeof(struct page *);
++	return usage;
+ }
+@@ -570,2 +630,11 @@ static void bpf_ringbuf_commit(void *sample, u64 flags, bool discard)
+-		new_len |= BPF_RINGBUF_DISCARD_BIT;
++		new_len |= BPF_RINGBUF_DISCARD_BIT;
++
++	if (IS_ENABLED(CONFIG_WASM_BPF_RINGBUF) && !discard) {
++		u32 size = ringbuf_total_data_sz(rb);
++		u32 end = (char *)sample - rb->data + new_len;
++
++		/* Publish the wrapped payload before clearing the busy bit. */
++		if (end > size)
++			memcpy(rb->data, rb->data + size, end - size);
++	}
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -41,2 +41,9 @@ config WASM_BPF_TRACEPOINT_LOAD
+
++config WASM_BPF_RINGBUF
++	bool "Small kernel-produced BPF ring buffers on Wasm"
++	depends on BPF_SYSCALL && VMALLOC_FLAT
++	help
++	  Use contiguous storage and alias the data pages only in user
++	  space. Accept up to 16 pages of data with no map flags.
++
+ #
