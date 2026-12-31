@@ -16,12 +16,12 @@ while IFS= read -r option; do
   grep -Fx -- "$option" "$out/.config" || { echo "Kconfig dropped $option" >&2; exit 1; }
 done < kernel/ebpf.config
 if grep -qx CONFIG_BPF_EVENTS=y "$out/.config"; then
-  echo "Expected raw tracepoints without CONFIG_BPF_EVENTS" >&2
+  echo "Expected raw tracepoints and kprobe.multi without CONFIG_BPF_EVENTS" >&2
   exit 1
 fi
 mkdir -p dist
 cp "$out/.config" dist/kernel.config
 cp "$out/vmlinux32.wasm" dist/
 guest_cc=("$ZIG" cc -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s)
-"${guest_cc[@]}" test/bpf.c test/connect4.c test/raw_tp.c -o dist/bpf-check
+"${guest_cc[@]}" test/bpf.c test/connect4.c test/raw_tp.c test/kprobe_multi.c -o dist/bpf-check
 "${guest_cc[@]}" test/io-check.c -o dist/io-check

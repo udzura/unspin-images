@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Read-only raw tracepoints using the regular BPF raw link lifetime. */
+/* Read-only BPF probes on static Wasm kernel tracepoints. */
 #include <linux/args.h>
 #include <linux/blk-mq.h>
 #include <linux/bpf.h>
 #include <linux/filter.h>
 #include <linux/fs.h>
+#include <linux/kallsyms.h>
 #include <linux/trace_events.h>
+#include <linux/uaccess.h>
 #include <net/tcp.h>
 #include <trace/events/block.h>
 #include <trace/events/sched.h>
@@ -45,10 +47,9 @@ const struct bpf_prog_ops raw_tracepoint_prog_ops = {
 };
 
 /* As in __bpf_trace_run(), protect map access and prevent recursion. */
-static void run_raw_tp(struct bpf_raw_tp_link *link, u64 *args)
+static void run_probe(struct bpf_prog *prog, u64 cookie, u64 *args)
 {
-	struct bpf_prog *prog = link->link.prog;
-	struct bpf_trace_run_ctx ctx = { .bpf_cookie = link->cookie };
+	struct bpf_trace_run_ctx ctx = { .bpf_cookie = cookie };
 	struct bpf_run_ctx *old;
 
 	rcu_read_lock_dont_migrate();
@@ -62,6 +63,11 @@ static void run_raw_tp(struct bpf_raw_tp_link *link, u64 *args)
 out:
 	bpf_prog_put_recursion_context(prog);
 	rcu_read_unlock_migrate();
+}
+
+static void run_raw_tp(struct bpf_raw_tp_link *link, u64 *args)
+{
+	run_probe(link->link.prog, link->cookie, args);
 }
 
 /*
@@ -188,3 +194,217 @@ int bpf_probe_unregister(struct bpf_raw_event_map *btp, struct bpf_raw_tp_link *
 {
 	return tracepoint_probe_unregister(btp->tp, btp->bpf_func, link);
 }
+
+#ifdef CONFIG_WASM_BPF_KPROBE_MULTI
+/* The wrappers already supply consecutive u64 slots at the offsets of arm64
+ * x0..x3. Return probes start at the final slot (x0 = signed result).
+ * Verify the common upper bound here and the actual arity at link time.
+ */
+static bool multi_valid_access(int off, int size, enum bpf_access_type type,
+			       const struct bpf_prog *prog,
+			       struct bpf_insn_access_aux *info)
+{
+	static_assert(offsetof(struct user_pt_regs, regs[0]) == 0);
+	return type == BPF_READ && size == sizeof(u64) && off >= 0 &&
+	       off % size == 0 && off < offsetof(struct user_pt_regs, regs[4]);
+}
+
+BPF_CALL_1(wasm_attach_cookie, void *, ctx)
+{
+	return container_of(current->bpf_ctx, struct bpf_trace_run_ctx, run_ctx)->bpf_cookie;
+}
+
+static const struct bpf_func_proto cookie_proto = {
+	.func = wasm_attach_cookie,
+	.ret_type = RET_INTEGER,
+	.arg1_type = ARG_PTR_TO_CTX,
+};
+
+static const struct bpf_func_proto *
+multi_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
+{
+	if (id == BPF_FUNC_get_attach_cookie)
+		return &cookie_proto;
+	return raw_tp_func_proto(id, prog);
+}
+
+const struct bpf_verifier_ops kprobe_verifier_ops = {
+	.get_func_proto = multi_func_proto,
+	.is_valid_access = multi_valid_access,
+};
+
+const struct bpf_prog_ops kprobe_prog_ops = {};
+
+#define MULTI_TARGET(fn, result, proto, params, ...) \
+	{ #fn, &__tracepoint_wasm_fentry_##fn, &__tracepoint_wasm_fexit_##fn, \
+	  COUNT_ARGS(__VA_ARGS__) },
+
+static const struct multi_target {
+	const char *name;
+	struct tracepoint *entry;
+	struct tracepoint *exit;
+	u32 nargs;
+} multi_targets[] = {
+	WASM_FUNCTIONS(MULTI_TARGET)
+};
+
+struct multi_probe {
+	struct wasm_multi_link *owner;
+	struct tracepoint *tp;
+	u32 first;
+	u64 cookie;
+};
+
+struct wasm_multi_link {
+	struct bpf_link link;
+	bool active;
+	u32 count;
+	struct multi_probe probes[ARRAY_SIZE(multi_targets)];
+};
+
+static void on_multi(void *data, u64 *slots)
+{
+	struct multi_probe *probe = data;
+
+	if (smp_load_acquire(&probe->owner->active))
+		run_probe(probe->owner->link.prog, probe->cookie, slots + probe->first);
+}
+
+static void multi_release(struct bpf_link *link)
+{
+	struct wasm_multi_link *multi = container_of(link, struct wasm_multi_link, link);
+
+	WRITE_ONCE(multi->active, false);
+	for (u32 i = 0; i < multi->count; i++) {
+		struct multi_probe *probe = &multi->probes[i];
+
+		tracepoint_probe_unregister(probe->tp, on_multi, probe);
+	}
+}
+
+static void multi_free(struct bpf_link *link)
+{
+	kfree(container_of(link, struct wasm_multi_link, link));
+}
+
+static int multi_info(const struct bpf_link *link, struct bpf_link_info *info)
+{
+	const struct wasm_multi_link *multi = container_of(link, struct wasm_multi_link, link);
+	u64 __user *cookies = u64_to_user_ptr(info->kprobe_multi.cookies);
+	u64 __user *addrs = u64_to_user_ptr(info->kprobe_multi.addrs);
+	u32 count = info->kprobe_multi.count;
+
+	if (!!count != !!addrs || (cookies && !count))
+		return -EINVAL;
+	info->kprobe_multi.count = multi->count;
+	info->kprobe_multi.flags = link->flags;
+	info->kprobe_multi.missed = 0;
+	if (!addrs)
+		return 0;
+	/* Wasm function indices are not kernel addresses. */
+	for (u32 i = 0; i < min(count, multi->count); i++)
+		if (put_user(0, &addrs[i]) ||
+		    (cookies && put_user(multi->probes[i].cookie, &cookies[i])))
+			return -EFAULT;
+	return count < multi->count ? -ENOSPC : 0;
+}
+
+static const struct bpf_link_ops multi_ops = {
+	.release = multi_release,
+	.dealloc_deferred = multi_free,
+	.fill_link_info = multi_info,
+};
+
+static int multi_resolve(struct wasm_multi_link *multi, const union bpf_attr *attr)
+{
+	const typeof(attr->link_create.kprobe_multi) *opts = &attr->link_create.kprobe_multi;
+	const char __user * const __user *syms = u64_to_user_ptr(opts->syms);
+	const u64 __user *cookies = u64_to_user_ptr(opts->cookies);
+	bool ret = opts->flags & BPF_F_KPROBE_MULTI_RETURN;
+
+	for (u32 i = 0; i < opts->cnt; i++) {
+		struct multi_probe *probe = &multi->probes[i];
+		const char __user *sym;
+		char name[KSYM_NAME_LEN];
+		long len;
+
+		if (get_user(sym, &syms[i]) ||
+		    (cookies && get_user(probe->cookie, &cookies[i])))
+			return -EFAULT;
+		len = strncpy_from_user(name, sym, sizeof(name));
+		if (len < 0)
+			return len;
+		if (len == sizeof(name))
+			return -ENAMETOOLONG;
+
+		for (size_t j = 0; j < ARRAY_SIZE(multi_targets); j++) {
+			const struct multi_target *target = &multi_targets[j];
+			u32 nregs = ret ? 1 : target->nargs;
+
+			if (strcmp(name, target->name))
+				continue;
+			if (multi->link.prog->aux->max_ctx_offset > nregs * sizeof(u64))
+				return -EINVAL;
+			probe->owner = multi;
+			probe->tp = ret ? target->exit : target->entry;
+			probe->first = ret ? target->nargs : 0;
+			break;
+		}
+		if (!probe->tp)
+			return -ENOENT;
+		for (u32 j = 0; j < i; j++)
+			if (multi->probes[j].tp == probe->tp)
+				return -EINVAL;
+	}
+	return 0;
+}
+
+int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+{
+	const typeof(attr->link_create.kprobe_multi) *opts = &attr->link_create.kprobe_multi;
+	struct bpf_link_primer primer;
+	struct wasm_multi_link *multi;
+	int err;
+
+	if (attr->link_create.flags || attr->link_create.target_fd ||
+	    attr->link_create.attach_type != BPF_TRACE_KPROBE_MULTI ||
+	    prog->expected_attach_type != BPF_TRACE_KPROBE_MULTI || prog->sleepable ||
+	    !opts->syms || opts->addrs || !opts->cnt ||
+	    (opts->flags & ~BPF_F_KPROBE_MULTI_RETURN))
+		return -EINVAL;
+	if (opts->cnt > ARRAY_SIZE(multi_targets))
+		return -E2BIG;
+
+	multi = kzalloc_obj(*multi);
+	if (!multi)
+		return -ENOMEM;
+	bpf_link_init(&multi->link, BPF_LINK_TYPE_KPROBE_MULTI, &multi_ops,
+		      prog, BPF_TRACE_KPROBE_MULTI);
+	multi->link.flags = opts->flags;
+	err = multi_resolve(multi, attr);
+	if (err)
+		goto free;
+	err = bpf_link_prime(&multi->link, &primer);
+	if (err)
+		goto free;
+
+	/* Publish only a complete set. Cleanup skips release on an unsettled link. */
+	for (u32 i = 0; i < opts->cnt; i++) {
+		struct multi_probe *probe = &multi->probes[i];
+
+		err = tracepoint_probe_register_may_exist(probe->tp, on_multi, probe);
+		if (err) {
+			multi_release(&multi->link);
+			tracepoint_synchronize_unregister();
+			bpf_link_cleanup(&primer);
+			return err;
+		}
+		multi->count++;
+	}
+	smp_store_release(&multi->active, true);
+	return bpf_link_settle(&primer);
+free:
+	kfree(multi);
+	return err;
+}
+#endif
