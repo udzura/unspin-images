@@ -6,6 +6,7 @@
 #include <linux/filter.h>
 #include <linux/fs.h>
 #include <linux/kallsyms.h>
+#include <linux/security.h>
 #include <linux/trace_events.h>
 #include <linux/uaccess.h>
 #include <net/tcp.h>
@@ -14,10 +15,74 @@
 #include <trace/events/sock.h>
 #include <trace/events/syscalls.h>
 
+#ifdef CONFIG_WASM_BPF_PROBE_READ
+/*
+ * User pointers belong to the current task's software page tables.
+ * A short copy can leave a prefix in dst, which the verifier treats as
+ * fully initialized even when the helper returns an error.
+ */
+BPF_CALL_3(wasm_probe_read_user, void *, dst, u32, size, const void __user *, src)
+{
+	int ret = copy_from_user_nofault(dst, src, size);
+
+	if (unlikely(ret < 0))
+		memset(dst, 0, size);
+	return ret;
+}
+
+BPF_CALL_3(wasm_probe_read_kernel, void *, dst, u32, size, u64, addr)
+{
+	int ret = -EFAULT;
+
+	/*
+	 * Wasm's __get_kernel_nofault is a plain linear-memory load. Check
+	 * the full 64-bit range before lowering to a Wasm memory index.
+	 * Subtract only after checking the upper bound to avoid wraparound.
+	 */
+	if (!size)
+		return 0;
+	if (addr >= memory_start && addr < memory_end && size <= memory_end - addr)
+		ret = copy_from_kernel_nofault(dst, (const void *)addr, size);
+	if (unlikely(ret < 0))
+		memset(dst, 0, size);
+	return ret;
+}
+
+static const struct bpf_func_proto wasm_probe_read_user_proto = {
+	.func = wasm_probe_read_user,
+	.gpl_only = true,
+	.ret_type = RET_INTEGER,
+	.arg1_type = ARG_PTR_TO_UNINIT_MEM,
+	.arg2_type = ARG_MEM_SIZE_OR_ZERO,
+	.arg3_type = ARG_ANYTHING,
+};
+
+static const struct bpf_func_proto wasm_probe_read_kernel_proto = {
+	.func = wasm_probe_read_kernel,
+	.gpl_only = true,
+	.ret_type = RET_INTEGER,
+	.arg1_type = ARG_PTR_TO_UNINIT_MEM,
+	.arg2_type = ARG_MEM_SIZE_OR_ZERO,
+	.arg3_type = ARG_ANYTHING,
+};
+#endif
+
 static const struct bpf_func_proto *
 raw_tp_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
 {
 	switch (id) {
+#ifdef CONFIG_WASM_BPF_PROBE_READ
+	case BPF_FUNC_probe_read_user:
+	case BPF_FUNC_probe_read_kernel:
+		/* Match bpf_base_func_proto() without publishing global helpers. */
+		if (!bpf_token_capable(prog->aux->token, CAP_BPF) ||
+		    !bpf_token_capable(prog->aux->token, CAP_PERFMON))
+			return NULL;
+		if (id == BPF_FUNC_probe_read_user)
+			return &wasm_probe_read_user_proto;
+		return security_locked_down(LOCKDOWN_BPF_READ_KERNEL) < 0 ?
+		       NULL : &wasm_probe_read_kernel_proto;
+#endif
 	case BPF_FUNC_map_lookup_elem:
 	case BPF_FUNC_map_update_elem:
 	case BPF_FUNC_map_delete_elem:

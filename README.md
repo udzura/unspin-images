@@ -226,7 +226,7 @@ sudo umount /sys/fs/bpf
 
 `raw-tp PATH` は `sys_enter` の write だけを PATH の map に加算する。他のイベントは一時 map の別々のキーを使う。`sys_enter` のリンクを閉じた後も `sys_exit` で戻り値を数えられ、両方を閉じるとカウントが止まる。`sys_exit` に syscall 番号は含まれない。番号と戻り値を対応付けるには、入口の番号を TID ごとに保存する。
 
-コンテキストは読み取り専用。ポインタは値として渡され、参照先を読む helper は使えない。対応 helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
+コンテキストは読み取り専用。引数のポインタは値として渡される。下記の probe read に加えて使える helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
 
 ロード時には sleepable な raw tracepoint、書き込み可能な raw tracepoint、通常の tracepoint を `EINVAL` で拒否する。一覧にない `sched_switch` へのアタッチは `ENOENT` で失敗する。各イベントの引数が N 個のとき、`args[N]` を読むプログラムはアタッチ時に `EINVAL` で拒否される。
 
@@ -254,7 +254,7 @@ sudo umount /sys/fs/bpf
 - 無効な FD への write は `vfs_write` に到達しない。読み取り専用の FD への write は `vfs_write` に到達し、`-EBADF` を返す。
 - ループバックへの TCP 接続では、関数テーブルを介して呼ばれる `tcp_v4_connect` のアドレス長と戻り値 0 を検査する。リンクを閉じた後の再接続ではカウントが増えない。
 
-この計装は unkernel 固有で、BTF を使う `fentry/` や `fexit/`、任意の命令位置へのアタッチには対応していない。観測できるのは独立した Wasm 関数を経由する呼び出しに限られる。インライン展開された呼び出しは対象外。ポインタの参照先や実レジスタは読めない。
+この計装は unkernel 固有で、BTF を使う `fentry/` や `fexit/`、任意の命令位置へのアタッチには対応していない。観測できるのは独立した Wasm 関数を経由する呼び出しに限られる。インライン展開された呼び出しは対象外。実レジスタは取得できない。
 
 #### kprobe.multi / kretprobe.multi でまとめて監視する
 
@@ -280,6 +280,31 @@ arm64 の `PT_REGS_PARMn(ctx)` と `PT_REGS_RC(ctx)` に対応する位置にラ
 通常の `kprobe/`、アドレス指定、ワイルドカード展開、session、sleepable プログラムには対応していない。リンク情報のアドレスは 0 を返す。対象を増やすときは下記の関数計装を追加する。関数名、入口・出口、引数の数は `WASM_FUNCTIONS` から自動的に反映される。
 
 `./script/smoke` またはゲスト内の `sudo /tmp/bpf-check kprobe-multi` で [検査プログラム](test/kprobe_multi.c) を実行する。3 関数の引数と符号付き戻り値、64 ビット cookie、リンクの複製と解除、未対応のロードやアタッチの拒否を確認する。
+
+#### 関数引数のポインタから値を読む
+
+`CONFIG_WASM_BPF_PROBE_READ=y` で raw tracepoint と kprobe.multi に 2 つの helper を追加する。どちらも GPL 互換プログラムに限り、通常の BPF と perfmon の権限検査を通す。カーネルの読み取りには lockdown の制限も適用する。`CONFIG_BPF_EVENTS` は無効のまま使える。
+
+| helper | 読み取り元 | `vfs_write` 入口の例 |
+| --- | --- | --- |
+| `bpf_probe_read_user` | 現在のタスクのユーザー仮想アドレス | 第 2 引数 `buf` のデータ |
+| `bpf_probe_read_kernel` | ゲストカーネルの線形メモリ | 第 4 引数 `pos` が指すファイル位置 |
+
+例として、`vfs_write` の入口で書き込み先の位置を取得する。ストリームでは `pos` が NULL の場合がある。
+
+```c
+__s64 pos;
+const void *ptr = (const void *)PT_REGS_PARM4(ctx);
+if (bpf_probe_read_kernel(&pos, sizeof(pos), ptr) == 0) {
+    /* pos を map に記録できる */
+}
+```
+
+[実装](kernel/bpf/wasm_raw_tp.c) はユーザー側で現在のページテーブルをたどり、未割り当てページを新たに割り当てない。カーネル側は 64 ビットのアドレスと長さが線形メモリの範囲に収まることを確認してから読む。両空間のアドレスは数値が重なることがあるので、引数の型に合わせて helper を選ぶ。読み取り成功時は 0 を返す。範囲外やページ途中の読み取り失敗では要求したコピー先全体をゼロにし、`-EFAULT` を返す。文字列用の `*_str` と旧 `bpf_probe_read` は対象外。
+
+`./script/smoke` またはゲスト内の `sudo /tmp/bpf-check probe-read` で [検査プログラム](test/probe_read.c) を実行する。自スレッドの `vfs_write` に両 API でアタッチし、ページ境界をまたぐ 8 バイトとファイル位置 123 を検査する。2 ページ目だけを `PROT_NONE` にしたときの全長ゼロ化、無効なアドレス、長さ 0、コピー先を超える長さの拒否、GPL 制限も確認する。
+
+**libbpf 1.5.1 の注意点**　この 2 つの helper を使う場合は `bpf_prog_load()` で命令列を直接ロードできる。`bpf_object__load()` は通常の tracepoint で [機能判定](https://github.com/libbpf/libbpf/blob/v1.5.1/src/features.c#L248-L266) を行う。このカーネルは通常の tracepoint プログラムを拒否するため、libbpf は両 helper を [旧 helper に変換](https://github.com/libbpf/libbpf/blob/v1.5.1/src/libbpf.c#L6918-L6944) し、ロードに失敗する。検証用にこの判定だけを `BPF_PROG_TYPE_RAW_TRACEPOINT` に変えた libbpf では、同じ ELF を `bpf_object__load()` でロードできた。
 
 #### ビルド時の変換
 
@@ -319,10 +344,10 @@ limactl stop unspin-images
 - `dist/vmlinux32.wasm` を計装してから、配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-6 種の raw tracepoint、3 関数の計装、kprobe.multi と I/O ドライバを含む Wasm は 12,273,062 バイト。kprobe.multi を追加する前の 12,270,791 バイトから 2,271 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
+6 種の raw tracepoint、3 関数の計装、kprobe.multi、probe read と I/O ドライバを含む Wasm は 12,273,447 バイト。probe read を追加する前の 12,273,062 バイトから 385 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
 
 ```text
-f61ca263fa1a6dcff0965d46dc858355d1b06f5b53c9db5db572ae9c2c7cf72b  unkernel.wasm
+843c7265979bd7411800eace874baefc74eb76733dd2092b6e2d852224c0866b  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）

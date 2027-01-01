@@ -1,0 +1,18 @@
+Subject: [PATCH] wasm: opt in to BPF probe read helpers
+
+Keep memory reads separate from the default tracing helper set. Only
+the Wasm raw tracepoint and kprobe.multi verifier ops expose them.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -26,2 +26,9 @@ config WASM_BPF_KPROBE_MULTI
+
++config WASM_BPF_PROBE_READ
++	bool "BPF probe reads for Wasm tracing programs"
++	depends on WASM_BPF_RAW_TRACEPOINTS && !BPF_EVENTS
++	help
++	  Allow privileged, GPL-compatible tracing programs to read guest
++	  kernel memory and the current task's user memory without faulting.
++
+ #
