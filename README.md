@@ -2,6 +2,8 @@
 
 [unspin 0.3.0](https://github.com/udzura/unspin/releases/tag/v0.3.0) 用に eBPF と static Tracepoint を有効にした 1 CPU 版の Linux をビルドし、Homebrew の `unspin-vm` で Alpine を起動する実験。
 
+[eBPF トレーシングの現状と展望](docs/ebpf-roadmap.md) に、Step 7.5 までの対応範囲、通常の arm64 Linux との比較方法、次の実験案をまとめた。
+
 ## Debian 起動用の共通ファイルを作る
 
 ```sh
