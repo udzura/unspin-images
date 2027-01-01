@@ -4,7 +4,9 @@
 #include <linux/blk-mq.h>
 #include <linux/bpf.h>
 #include <linux/filter.h>
+#include <linux/fs.h>
 #include <linux/trace_events.h>
+#include <net/tcp.h>
 #include <trace/events/block.h>
 #include <trace/events/sched.h>
 #include <trace/events/sock.h>
@@ -98,8 +100,70 @@ WASM_RAW_TRACEPOINTS(DEFINE_PROBE)
 	{ .tp = &__tracepoint_##name, .bpf_func = on_##name,		\
 	  .num_args = COUNT_ARGS(__VA_ARGS__) },
 
+/*
+ * The bundler swaps each exported wrapper with its target after wasm-opt.
+ * Only the wrapper's direct call is redirected to the original body. Existing
+ * callers (including table entries) keep the target's function index.
+ *
+ * Target, return type, prototype, call arguments, then one raw slot per arg.
+ * Exit probes append the signed return value after the original arguments.
+ */
+#define WASM_FUNCTIONS(X) \
+	X(vfs_read, ssize_t, \
+	  TP_PROTO(struct file *file, char __user *buf, size_t count, loff_t *pos), \
+	  TP_ARGS(file, buf, count, pos), \
+	  (unsigned long)file, (unsigned long)buf, count, (unsigned long)pos) \
+	X(vfs_write, ssize_t, \
+	  TP_PROTO(struct file *file, const char __user *buf, size_t count, loff_t *pos), \
+	  TP_ARGS(file, buf, count, pos), \
+	  (unsigned long)file, (unsigned long)buf, count, (unsigned long)pos) \
+	X(tcp_v4_connect, int, \
+	  TP_PROTO(struct sock *sk, struct sockaddr_unsized *addr, int len), \
+	  TP_ARGS(sk, addr, len), (unsigned long)sk, (unsigned long)addr, (u32)len)
+
+static void on_function(void *data, u64 *slots)
+{
+	run_raw_tp(data, slots);
+}
+
+#define FUNCTION_TRACE(event)						\
+	DECLARE_TRACE_EVENT(event, TP_PROTO(u64 *slots), TP_ARGS(slots)); \
+	DEFINE_TRACE(event, TP_PROTO(u64 *slots), TP_ARGS(slots));
+
+#define FUNCTION_WRAPPER(fn, result, proto, params, ...)		\
+FUNCTION_TRACE(wasm_fentry_##fn)					\
+FUNCTION_TRACE(wasm_fexit_##fn)						\
+typeof(fn) unspin_wrap_##fn;						\
+__attribute__((export_name("unspin_wrap_" #fn)))			\
+result unspin_wrap_##fn(proto)						\
+{									\
+	result ret;							\
+									\
+	static_assert(COUNT_ARGS(proto) == COUNT_ARGS(__VA_ARGS__));	\
+	static_assert(COUNT_ARGS(proto) + 1 <= MAX_BPF_FUNC_ARGS);	\
+	if (trace_wasm_fentry_##fn##_enabled()) {			\
+		u64 entry[] = { __VA_ARGS__ };				\
+		trace_wasm_fentry_##fn(entry);				\
+	}								\
+	ret = fn(params);						\
+	if (trace_wasm_fexit_##fn##_enabled()) {				\
+		u64 exit[] = { __VA_ARGS__, ret };			\
+		trace_wasm_fexit_##fn(exit);				\
+	}								\
+	return ret;							\
+}
+
+WASM_FUNCTIONS(FUNCTION_WRAPPER)
+
+#define FUNCTION_ENTRY(fn, result, proto, params, ...)			\
+	{ .tp = &__tracepoint_wasm_fentry_##fn, .bpf_func = on_function, \
+	  .num_args = COUNT_ARGS(__VA_ARGS__) },				\
+	{ .tp = &__tracepoint_wasm_fexit_##fn, .bpf_func = on_function, \
+	  .num_args = COUNT_ARGS(__VA_ARGS__) + 1 },
+
 static struct bpf_raw_event_map raw_events[] = {
 	WASM_RAW_TRACEPOINTS(PROBE_ENTRY)
+	WASM_FUNCTIONS(FUNCTION_ENTRY)
 };
 
 struct bpf_raw_event_map *bpf_get_raw_tracepoint(const char *name)

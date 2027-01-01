@@ -13,7 +13,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum event { ENTER, LEAVE, EXEC, EXIT, LISTEN, BLOCK, EVENT_COUNT };
+enum event {
+    ENTER, LEAVE, EXEC, EXIT, LISTEN, BLOCK,
+    READ_IN, READ_OUT, WRITE_IN, WRITE_OUT, CONNECT_IN, CONNECT_OUT, EVENT_COUNT
+};
 static const struct {
     const char *name;
     unsigned nargs;
@@ -24,6 +27,12 @@ static const struct {
     [EXIT]   = { "sched_process_exit", 2 },
     [LISTEN] = { "inet_sock_set_state", 3 },
     [BLOCK]  = { "block_rq_complete", 3 },
+    [READ_IN]     = { "wasm_fentry_vfs_read", 4 },
+    [READ_OUT]    = { "wasm_fexit_vfs_read", 5 },
+    [WRITE_IN]    = { "wasm_fentry_vfs_write", 4 },
+    [WRITE_OUT]   = { "wasm_fexit_vfs_write", 5 },
+    [CONNECT_IN]  = { "wasm_fentry_tcp_v4_connect", 3 },
+    [CONNECT_OUT] = { "wasm_fexit_tcp_v4_connect", 4 },
 };
 
 static void expect_load_rejected(enum bpf_prog_type type, uint32_t flags)
@@ -181,6 +190,53 @@ static void check_syscalls(int counter, int map)
     puts("raw_tp/sys_enter + sys_exit: counted write attempts and -EBADF returns independently");
 }
 
+static void short_read(int fds[2])
+{
+    char buf[7];
+    if (write(fds[1], "x", 1) != 1) err(1, "write pipe");
+    if (read(fds[0], buf, sizeof(buf)) != 1 || buf[0] != 'x') errx(1, "expected short pipe read");
+}
+
+static void check_vfs(int map)
+{
+    int fds[2];
+    if (pipe(fds) < 0) err(1, "pipe");
+    pid_t tid = gettid();
+    int read_in = watch(map, READ_IN, 2, 7, tid);
+    int read_out = watch(map, READ_OUT, 4, 1, tid);
+    int write_in = watch(map, WRITE_IN, 2, 1, tid);
+    int write_out = watch(map, WRITE_OUT, 4, -EBADF, tid);
+
+    // The same errno at the syscall boundary can come from different layers.
+    bad_write(); // Invalid FD, so vfs_write is never called.
+    expect(map, WRITE_IN, 0);
+    expect(map, WRITE_OUT, 0);
+    if (write(fds[0], "x", 1) != -1 || errno != EBADF) errx(1, "expected read-only FD");
+    expect(map, WRITE_IN, 1);
+    expect(map, WRITE_OUT, 1);
+
+    // Requested read size and actual return differ. Successful writes pass
+    // the entry filter but not the -EBADF return filter.
+    short_read(fds);
+    expect(map, READ_IN, 1);
+    expect(map, READ_OUT, 1);
+    expect(map, WRITE_IN, 2);
+    expect(map, WRITE_OUT, 1);
+    close(read_in);
+    close(write_in);
+    short_read(fds);
+    expect(map, READ_IN, 1);
+    expect(map, READ_OUT, 2);
+    expect(map, WRITE_IN, 2);
+    close(read_out);
+    close(write_out);
+    short_read(fds);
+    expect(map, READ_OUT, 2);
+    close(fds[0]);
+    close(fds[1]);
+    puts("wasm_fentry/fexit: vfs_read requested 7 and returned 1, vfs_write matched only VFS -EBADF");
+}
+
 static void check_process(int map)
 {
     // Let the parent install both TID filters before the child calls exec.
@@ -220,10 +276,32 @@ static void check_listen(int map)
     int link = watch(map, LISTEN, 2, TCP_LISTEN, gettid());
     if (listen(fd, 1) < 0) err(1, "listen");
     expect(map, LISTEN, 1);
+
+    // tcp_v4_connect is called through the socket's protocol table.
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &len) < 0) err(1, "getsockname");
+    int enter = watch(map, CONNECT_IN, 2, sizeof(addr), gettid());
+    int leave = watch(map, CONNECT_OUT, 3, 0, gettid());
+    for (int i = 0; i < 2; i++) {
+        int client = socket(AF_INET, SOCK_STREAM, 0);
+        if (client < 0) err(1, "socket");
+        if (connect(client, (struct sockaddr *)&addr, len) < 0) err(1, "connect");
+        int peer = accept(fd, NULL, NULL);
+        if (peer < 0) err(1, "accept");
+        close(peer);
+        close(client);
+        expect(map, CONNECT_IN, 1);
+        expect(map, CONNECT_OUT, 1);
+        if (i == 0) {
+            close(enter);
+            close(leave);
+        }
+    }
     close(fd);
     close(link);
     expect(map, LISTEN, 1);
     puts("raw_tp/inet_sock_set_state: matched TCP_LISTEN on loopback");
+    puts("wasm_fentry/fexit: tcp_v4_connect matched addr_len and return 0 until detach");
 }
 
 static void check_block(int map)
@@ -260,6 +338,7 @@ int check_raw_tp(int counter)
     if (map < 0) err(1, "create raw tracepoint counters");
     check_bounds(map);
     check_syscalls(counter, map);
+    check_vfs(map);
     check_process(map);
     check_listen(map);
     check_block(map);
