@@ -344,7 +344,7 @@ RINGBUF_LIBBPF_CHECK=build/ringbuf-libbpf ./script/smoke
 
 5 種類の容量で空のリングを検査した後、`bpf_object__open_mem()`、`bpf_object__load()` で ELF をロードし、`ring_buffer__new()` と `bpf_program__attach()` で受信を開始する。4 KiB のリングに対して `getpid` と `gettid` を交互に計 384 回呼び、32 件ずつ `ring_buffer__consume()` で読み出す。
 
-ヘッダー込みで 1 件 24 バイトなので、171 件目と 342 件目はリングの末尾をまたぐ。全件の PID・TID・syscall 番号・順序と、読み書き位置がともに 9,216 バイトに達したことを検査する。対象外の呼び出しとデタッチ後のイベントは受信しない。待機中の `ring_buffer__poll()` への通知は未検証。
+ヘッダー込みで 1 件 24 バイトなので、171 件目と 342 件目はリングの末尾をまたぐ。全件の PID・TID・syscall 番号・順序と、読み書き位置がともに 9,216 バイトに達したことを検査する。対象外の呼び出しとデタッチ後のイベントは受信しない。
 
 #### reserve / submit / discard / query と満杯時の挙動
 
@@ -364,6 +364,26 @@ RINGBUF_LIBBPF_CHECK=build/ringbuf-libbpf ./script/smoke
 | output が 0 を返し、1 件を受信 | 4,152 | 4,152 | 0 |
 
 `query` で取得した容量、未消費バイト数、読み書き位置を libbpf の値と照合する。上書きモードは無効で `BPF_RB_OVERWRITE_POS` は 0。複数の値を比較できるよう、検査中は他のスレッドから読み書きしない。`discard` の領域は読み手が通過するまで未消費バイトに含まれる。
+
+#### ring_buffer__poll() で通知を待つ
+
+上の `RINGBUF_LIBBPF_CHECK` を指定したテストで、無改造の libbpf 1.5.1 を使って以下の 7 ケースも検査する。固定版のカーネルには ringbuf の待ち行列と [タイマー割り込みで処理する irq_work](https://github.com/pithings/unkernel/blob/8c60aa603a3e57e385b2abc7217702faf9a6cf81/kernel/patches/linux/wasm-add-the-Wasm-WebAssembly-architecture.patch#L1369-L1375) がある。Step 7.3 と同じ Wasm で通知まで動作する。
+
+[受信テスト](test/ringbuf_libbpf.c) は毎回新しいリングと epoll FD を作り、子プロセスで `ring_buffer__poll()` を呼ぶ。親は `/proc/<子の PID>/syscall` で子がその FD の `epoll_pwait` で待機中と確認してから、[送信側](test/ringbuf.bpf.c) の `raw_tp/sys_enter` を発火させる。通知抑止には `getgid` による output、強制通知には `getegid` による submit を使う。
+
+| 待機中に行う操作 | poll の終了理由 | コールバック | 後から consume で取得 |
+|---|---|---:|---:|
+| 何も送らない | タイムアウト | 0 件 | 0 件 |
+| 通常の output | 通知 | 1 件 | 0 件 |
+| 通常の submit | 通知 | 1 件 | 0 件 |
+| 通常の discard | 通知 | 0 件 | 0 件 |
+| `BPF_RB_NO_WAKEUP` で output | タイムアウト | 0 件 | 1 件 |
+| 同じ output の後、通常の submit | タイムアウト | 0 件 | 2 件 |
+| 同じ output の後、`BPF_RB_FORCE_WAKEUP` で submit | 通知 | 2 件 | 0 件 |
+
+通常の通知は読み手が直前のレコードまで消費した場合に発生する。最初の通知を抑えた場合は、次の通常送信でも読み手が起きず、強制通知を送ると未読分もまとめて届く。`discard` では読み手が起きて読み取り位置が進むが、poll の戻り値はタイムアウトと同じ 0 になる。
+
+タイムアウトを期待するケースは 250 ms、通知を期待するケースは上限 3 秒で検査する。ログの時間はゲスト内で poll を呼んでから戻るまでの経過時間で、親が待機状態を確認する時間も含む。
 
 ## macOS からビルドする
 

@@ -45,7 +45,8 @@ SEC("raw_tp/sys_enter")
 int on_reserve(struct bpf_raw_tracepoint_args *ctx)
 {
     __u64 nr = ctx->args[1];
-    if (nr != __NR_getpid && nr != __NR_gettid && nr != __NR_getuid && nr != __NR_getppid)
+    if (nr != __NR_getpid && nr != __NR_gettid && nr != __NR_getuid &&
+        nr != __NR_getppid && nr != __NR_getgid && nr != __NR_getegid)
         return 0;
 
     __u32 key = 0;
@@ -66,9 +67,10 @@ int on_reserve(struct bpf_raw_tracepoint_args *ctx)
         return 0;
     }
 
-    if (nr == __NR_getuid) {
+    if (nr == __NR_getuid || nr == __NR_getgid) {
+        __u64 flags = nr == __NR_getgid ? BPF_RB_NO_WAKEUP : 0;
         struct sequence_event sample = { .pid_tgid = pid_tgid, .seq = s->sent };
-        s->output_result = bpf_ringbuf_output(&events, &sample, sizeof(sample), 0);
+        s->output_result = bpf_ringbuf_output(&events, &sample, sizeof(sample), flags);
         if (!s->output_result)
             s->sent++;
         return 0;
@@ -85,7 +87,7 @@ int on_reserve(struct bpf_raw_tracepoint_args *ctx)
         bpf_ringbuf_discard(event, 0);
         s->discarded++;
     } else {
-        bpf_ringbuf_submit(event, 0);
+        bpf_ringbuf_submit(event, nr == __NR_getegid ? BPF_RB_FORCE_WAKEUP : 0);
         s->sent++;
     }
     return 0;
