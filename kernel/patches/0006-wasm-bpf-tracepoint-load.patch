@@ -1,0 +1,45 @@
+Subject: [PATCH] wasm: verify tracepoint programs for BPF feature detection
+
+Allow loaders to test probe-read helpers with a real tracepoint program
+FD. Keep perf disabled so the existing perf link stub rejects attachment.
+The Wasm verifier ops provide no tracepoint context or test-run method.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -33,2 +33,10 @@ config WASM_BPF_PROBE_READ
+
++config WASM_BPF_TRACEPOINT_LOAD
++	bool "Load tracepoint programs for BPF helper detection"
++	depends on WASM_BPF_PROBE_READ && !BPF_EVENTS && !PERF_EVENTS
++	help
++	  Let userspace check probe-read support using BPF_PROG_TYPE_TRACEPOINT
++	  without providing an event context, attachment or execution. A
++	  successful load does not imply that tracepoint links are available.
++
+ #
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -2969,3 +2969,7 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_attr *attr_log)
+
+-	bpf_prog_load_fixup_attach_type(attr);
++	if (IS_ENABLED(CONFIG_WASM_BPF_TRACEPOINT_LOAD) && type == BPF_PROG_TYPE_TRACEPOINT &&
++	    (attr->expected_attach_type || (attr->prog_flags & BPF_F_SLEEPABLE)))
++		return -EINVAL;
++
++	bpf_prog_load_fixup_attach_type(attr);
+
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -41,5 +41,7 @@
+ #endif
+-#ifdef CONFIG_BPF_EVENTS
++#if defined(CONFIG_BPF_EVENTS) || defined(CONFIG_WASM_BPF_TRACEPOINT_LOAD)
+ BPF_PROG_TYPE(BPF_PROG_TYPE_TRACEPOINT, tracepoint,
+-	      __u64, u64)
++	      __u64, u64)
++#endif
++#ifdef CONFIG_BPF_EVENTS
+ BPF_PROG_TYPE(BPF_PROG_TYPE_PERF_EVENT, perf_event,

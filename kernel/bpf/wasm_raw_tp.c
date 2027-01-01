@@ -95,6 +95,27 @@ raw_tp_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
 	}
 }
 
+#ifdef CONFIG_WASM_BPF_TRACEPOINT_LOAD
+/*
+ * libbpf checks for split probe-read helpers by loading a tracepoint
+ * program. Use the same helper policy as the probes that will run it.
+ * Leave is_valid_access and test_run unset: there is no event context.
+ */
+static const struct bpf_func_proto *
+tracepoint_load_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
+{
+	if (id == BPF_FUNC_probe_read_kernel || id == BPF_FUNC_probe_read_user)
+		return raw_tp_func_proto(id, prog);
+	return NULL;
+}
+
+const struct bpf_verifier_ops tracepoint_verifier_ops = {
+	.get_func_proto = tracepoint_load_func_proto,
+};
+
+const struct bpf_prog_ops tracepoint_prog_ops = {};
+#endif
+
 static bool raw_tp_valid_access(int off, int size, enum bpf_access_type type,
 				const struct bpf_prog *prog,
 				struct bpf_insn_access_aux *info)

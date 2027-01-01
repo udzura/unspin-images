@@ -228,7 +228,7 @@ sudo umount /sys/fs/bpf
 
 コンテキストは読み取り専用。引数のポインタは値として渡される。下記の probe read に加えて使える helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
 
-ロード時には sleepable な raw tracepoint、書き込み可能な raw tracepoint、通常の tracepoint を `EINVAL` で拒否する。一覧にない `sched_switch` へのアタッチは `ENOENT` で失敗する。各イベントの引数が N 個のとき、`args[N]` を読むプログラムはアタッチ時に `EINVAL` で拒否される。
+ロード時には sleepable な raw tracepoint と tracepoint、書き込み可能な raw tracepoint、perf event プログラムを `EINVAL` で拒否する。一覧にない `sched_switch` へのアタッチは `ENOENT` で失敗する。各イベントの引数が N 個のとき、`args[N]` を読むプログラムはアタッチ時に `EINVAL` で拒否される。
 
 ### 既存の static tracepoint を追加する
 
@@ -304,7 +304,15 @@ if (bpf_probe_read_kernel(&pos, sizeof(pos), ptr) == 0) {
 
 `./script/smoke` またはゲスト内の `sudo /tmp/bpf-check probe-read` で [検査プログラム](test/probe_read.c) を実行する。自スレッドの `vfs_write` に両 API でアタッチし、ページ境界をまたぐ 8 バイトとファイル位置 123 を検査する。2 ページ目だけを `PROT_NONE` にしたときの全長ゼロ化、無効なアドレス、長さ 0、コピー先を超える長さの拒否、GPL 制限も確認する。
 
-**libbpf 1.5.1 の注意点**　この 2 つの helper を使う場合は `bpf_prog_load()` で命令列を直接ロードできる。`bpf_object__load()` は通常の tracepoint で [機能判定](https://github.com/libbpf/libbpf/blob/v1.5.1/src/features.c#L248-L266) を行う。このカーネルは通常の tracepoint プログラムを拒否するため、libbpf は両 helper を [旧 helper に変換](https://github.com/libbpf/libbpf/blob/v1.5.1/src/libbpf.c#L6918-L6944) し、ロードに失敗する。検証用にこの判定だけを `BPF_PROG_TYPE_RAW_TRACEPOINT` に変えた libbpf では、同じ ELF を `bpf_object__load()` でロードできた。
+#### 無改造の libbpf で probe read を使う
+
+libbpf 1.5.1 の `bpf_object__load()` は、通常の tracepoint プログラムをロードして [probe read の有無を判定](https://github.com/libbpf/libbpf/blob/v1.5.1/src/features.c#L248-L266) する。このロードに失敗すると、raw tracepoint や kprobe.multi で使う 2 つの呼び出しも [旧 helper に変換](https://github.com/libbpf/libbpf/blob/v1.5.1/src/libbpf.c#L6918-L6944) され、本来のプログラムをロードできない。
+
+[互換パッチ](kernel/patches/0006-wasm-bpf-tracepoint-load.patch) は `CONFIG_WASM_BPF_TRACEPOINT_LOAD=y` で `BPF_PROG_TYPE_TRACEPOINT` のロードだけを有効にする。通常の verifier を通し、成功時に実際のプログラム FD を返す。この型で許可する helper は `bpf_probe_read_kernel` と `bpf_probe_read_user` のみ。イベントのコンテキストへの直接アクセス、sleepable 指定、非ゼロの `expected_attach_type` は拒否する。
+
+**通常の tracepoint のアタッチと実行には対応しない。** ロードの成否だけで機能を判定するツールでは対応済みと表示される場合がある。`CONFIG_BPF_EVENTS` と `CONFIG_PERF_EVENTS` は無効で、`BPF_LINK_CREATE` に `BPF_PERF_EVENT` を指定すると `EOPNOTSUPP` を返す。`BPF_RAW_TRACEPOINT_OPEN` での流用や `BPF_PROG_TEST_RUN` もできない。これらの制限と FD の型を `sudo /tmp/bpf-check probe-read` で検査する。
+
+別途、Alpine の libbpf 1.5.1 をそのままリンクし、Clang でコンパイルした `kprobe.multi` を `bpf_object__load()` でロードした。5 回とも `vfs_write` でパイプに書いた 16 バイトと、`tcp_v4_connect` でカーネル内の接続先 IP アドレス・ポートを取得できた。
 
 #### ビルド時の変換
 
@@ -344,10 +352,10 @@ limactl stop unspin-images
 - `dist/vmlinux32.wasm` を計装してから、配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-6 種の raw tracepoint、3 関数の計装、kprobe.multi、probe read と I/O ドライバを含む Wasm は 12,273,447 バイト。probe read を追加する前の 12,273,062 バイトから 385 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
+上記の設定でビルドした Wasm は 12,273,696 バイト。通常の tracepoint のロードに対応する前の 12,273,447 バイトから 249 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
 
 ```text
-843c7265979bd7411800eace874baefc74eb76733dd2092b6e2d852224c0866b  unkernel.wasm
+3b2467e077003d66f3df2a6a0a4e78283c4629dde255b5a24f0420f181f3a67e  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）

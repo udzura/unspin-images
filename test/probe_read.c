@@ -159,8 +159,74 @@ static void check_readers(int multi, int fd, int sink, char *pages, size_t page)
            multi ? "kprobe.multi" : "raw_tp");
 }
 
+// A feature check must obtain a normal program FD, but never an event link.
+static void check_tracepoint_load(void)
+{
+    struct bpf_insn program[] = {
+        { BPF_ALU64 | BPF_MOV | BPF_X, 1, 10, 0, 0 },
+        { BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, -8 },
+        { BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 8 },
+        { BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0 },
+        { BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_probe_read_kernel },
+        { BPF_JMP | BPF_EXIT, 0, 0, 0, 0 },
+    };
+    union bpf_attr load = {
+        .prog_type = BPF_PROG_TYPE_TRACEPOINT, .license = (uintptr_t)"GPL",
+        .insns = (uintptr_t)program, .insn_cnt = sizeof(program) / sizeof(program[0]),
+    };
+    int prog = syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load));
+    if (prog < 0) err(1, "tracepoint probe_read_kernel feature check");
+    struct bpf_prog_info info = {0};
+    union bpf_attr get = {
+        .info = { .bpf_fd = prog, .info_len = sizeof(info), .info = (uintptr_t)&info },
+    };
+    if (syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, &get, sizeof(get)) < 0)
+        err(1, "tracepoint program info");
+    if (info.type != BPF_PROG_TYPE_TRACEPOINT || !info.id)
+        errx(1, "invalid tracepoint program info");
+
+    union bpf_attr perf = {
+        .link_create = { .prog_fd = prog, .attach_type = BPF_PERF_EVENT },
+    };
+    if (syscall(SYS_bpf, BPF_LINK_CREATE, &perf, sizeof(perf)) >= 0 || errno != EOPNOTSUPP)
+        errx(1, "expected unsupported tracepoint attachment");
+    union bpf_attr raw = {
+        .raw_tracepoint = { .prog_fd = prog, .name = (uintptr_t)"sys_enter" },
+    };
+    if (syscall(SYS_bpf, BPF_RAW_TRACEPOINT_OPEN, &raw, sizeof(raw)) >= 0 || errno != EINVAL)
+        errx(1, "expected raw tracepoint type mismatch");
+    union bpf_attr run = { .test.prog_fd = prog };
+    if (syscall(SYS_bpf, BPF_PROG_TEST_RUN, &run, sizeof(run)) >= 0)
+        errx(1, "unexpected tracepoint program execution");
+    if (close(prog)) err(1, "close tracepoint program");
+
+    program[4].imm = BPF_FUNC_probe_read_user;
+    prog = syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load));
+    if (prog < 0) err(1, "tracepoint probe_read_user feature check");
+    close(prog);
+    load.license = (uintptr_t)"Proprietary";
+    if (syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load)) >= 0 || errno != EINVAL)
+        errx(1, "expected GPL restriction on tracepoint helper");
+    load.license = (uintptr_t)"GPL";
+    load.expected_attach_type = BPF_TRACE_KPROBE_MULTI;
+    if (syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load)) >= 0 || errno != EINVAL)
+        errx(1, "unexpected tracepoint attach type accepted");
+    load.expected_attach_type = 0;
+    program[4].imm = BPF_FUNC_probe_read;
+    if (syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load)) >= 0 || errno != EINVAL)
+        errx(1, "unexpected legacy probe_read support");
+
+    program[0] = (struct bpf_insn){ BPF_LDX | BPF_MEM | BPF_DW, 0, 1, 8, 0 };
+    program[1] = (struct bpf_insn){ BPF_JMP | BPF_EXIT, 0, 0, 0, 0 };
+    load.insn_cnt = 2;
+    if (syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load)) >= 0 || errno != EACCES)
+        errx(1, "unexpected tracepoint context access");
+    puts("tracepoint: verified both probe_read helpers, refused context access, attachment and test run");
+}
+
 int check_probe_read(void)
 {
+    check_tracepoint_load();
     char path[] = "/tmp/probe-read-XXXXXX";
     int fd = mkstemp(path);
     if (fd < 0 || unlink(path)) err(1, "test file");

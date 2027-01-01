@@ -325,8 +325,9 @@ int check_raw_tp(int counter)
 {
     expect_load_rejected(BPF_PROG_TYPE_RAW_TRACEPOINT, BPF_F_SLEEPABLE);
     expect_load_rejected(BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE, 0);
-    expect_load_rejected(BPF_PROG_TYPE_TRACEPOINT, 0);
-    puts("BPF_PROG_LOAD: rejected sleepable raw_tp, writable raw_tp and regular tracepoint");
+    expect_load_rejected(BPF_PROG_TYPE_TRACEPOINT, BPF_F_SLEEPABLE);
+    expect_load_rejected(BPF_PROG_TYPE_PERF_EVENT, 0);
+    puts("BPF_PROG_LOAD: rejected sleepable raw_tp and tracepoint, writable raw_tp and perf_event");
 
     union bpf_attr attr = {
         .map_type = BPF_MAP_TYPE_ARRAY,
