@@ -5,6 +5,7 @@
 #include <linux/bpf.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -35,6 +36,39 @@ static void reject_mapping(int fd, off_t off, size_t size, int prot, int expecte
         errx(1, "unexpected ringbuf mapping result at offset %lld, size %zu", (long long)off, size);
 }
 
+// A non-NULL reservation must be submitted or discarded on every exit path.
+static void check_reservation_lifetime(int fd)
+{
+    struct bpf_insn insns[] = {
+        { BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, fd },
+        { 0, 0, 0, 0, 0 },
+        { BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 16 },
+        { BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, 0 },
+        { BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ringbuf_reserve },
+        { BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3, 0 },
+        { BPF_ALU64 | BPF_MOV | BPF_X, 1, 0, 0, 0 },
+        { BPF_ALU64 | BPF_MOV | BPF_K, 2, 0, 0, 0 },
+        { BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_ringbuf_discard },
+        { BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0 },
+        { BPF_JMP | BPF_EXIT, 0, 0, 0, 0 },
+    };
+    char log[8192] = {0};
+    union bpf_attr load = {
+        .prog_type = BPF_PROG_TYPE_RAW_TRACEPOINT, .license = (uintptr_t)"GPL",
+        .insns = (uintptr_t)insns, .insn_cnt = sizeof(insns) / sizeof(insns[0]),
+        .log_level = 1, .log_buf = (uintptr_t)log, .log_size = sizeof(log),
+    };
+    int prog = syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load));
+    if (prog < 0) err(1, "load ringbuf reserve/discard: %s", log);
+    close(prog);
+
+    insns[8] = insns[9]; // Replace discard with a move, leaking the reservation.
+    if (syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load)) >= 0 ||
+        errno != EINVAL || !strstr(log, "Unreleased reference"))
+        errx(1, "expected verifier rejection of unreleased reservation: %s", log);
+    puts("ringbuf: verifier accepted reserve/discard and rejected an unreleased reservation");
+}
+
 int check_ringbuf(void)
 {
     const size_t page = getpagesize(), size = 2 * page;
@@ -50,6 +84,7 @@ int check_ringbuf(void)
 
     int fd = create_ring(BPF_MAP_TYPE_RINGBUF, size, 0);
     if (fd < 0) err(1, "BPF_MAP_TYPE_RINGBUF");
+    check_reservation_lifetime(fd);
     reject_mapping(fd, 0, page * 2, rw, EPERM);
     reject_mapping(fd, page, page, rw, EPERM);
     reject_mapping(fd, 2 * page, page, rw, EPERM);

@@ -85,6 +85,10 @@ raw_tp_func_proto(enum bpf_func_id id, const struct bpf_prog *prog)
 #endif
 #ifdef CONFIG_WASM_BPF_RINGBUF
 	case BPF_FUNC_ringbuf_output:
+	case BPF_FUNC_ringbuf_reserve:
+	case BPF_FUNC_ringbuf_submit:
+	case BPF_FUNC_ringbuf_discard:
+	case BPF_FUNC_ringbuf_query:
 #endif
 	case BPF_FUNC_map_lookup_elem:
 	case BPF_FUNC_map_update_elem:
