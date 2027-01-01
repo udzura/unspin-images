@@ -16,7 +16,7 @@ while IFS= read -r option; do
   grep -Fx -- "$option" "$out/.config" || { echo "Kconfig dropped $option" >&2; exit 1; }
 done < kernel/ebpf.config
 if grep -qx CONFIG_BPF_EVENTS=y "$out/.config"; then
-  echo "Expected raw sys_enter without CONFIG_BPF_EVENTS" >&2
+  echo "Expected raw tracepoints without CONFIG_BPF_EVENTS" >&2
   exit 1
 fi
 mkdir -p dist

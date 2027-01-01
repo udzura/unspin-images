@@ -1,12 +1,30 @@
-// Count only this thread's write(2) calls on the guest-wide sys_enter hook.
+// Attach to real guest events. Only sys_enter writes to the user's pinned map.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/bpf.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+enum event { ENTER, LEAVE, EXEC, EXIT, LISTEN, BLOCK, EVENT_COUNT };
+static const struct {
+    const char *name;
+    unsigned nargs;
+} events[] = {
+    [ENTER]  = { "sys_enter", 2 },
+    [LEAVE]  = { "sys_exit", 2 },
+    [EXEC]   = { "sched_process_exec", 3 },
+    [EXIT]   = { "sched_process_exit", 2 },
+    [LISTEN] = { "inet_sock_set_state", 3 },
+    [BLOCK]  = { "block_rq_complete", 3 },
+};
 
 static void expect_load_rejected(enum bpf_prog_type type, uint32_t flags)
 {
@@ -27,18 +45,21 @@ static void expect_load_rejected(enum bpf_prog_type type, uint32_t flags)
         err(1, "expected EINVAL for type %u flags %#x", type, flags);
 }
 
-static int load_counter(int counter, int offset)
+// Match args[arg] and the TID. Block completions may run on another task,
+// so match the block status instead of the TID in that case.
+static int load_counter(int map, enum event event, unsigned arg, int match, pid_t tid)
 {
-    // sys_enter args[1] is the syscall number. The low half of pid_tgid is the TID.
+    struct bpf_insn get_tid = { BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_pid_tgid };
+    struct bpf_insn get_status = { BPF_LDX | BPF_MEM | BPF_DW, 0, 1, 8, 0 };
     struct bpf_insn program[] = {
-        { BPF_LDX | BPF_MEM | BPF_DW, 2, 1, offset, 0 },
-        { BPF_JMP | BPF_JNE | BPF_K, 2, 0, 11, SYS_write },
-        { BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_current_pid_tgid },
-        { BPF_JMP32 | BPF_JNE | BPF_K, 0, 0, 9, syscall(SYS_gettid) },
+        { BPF_LDX | BPF_MEM | BPF_DW, 2, 1, arg * sizeof(uint64_t), 0 },
+        { BPF_JMP | BPF_JNE | BPF_K, 2, 0, 11, match },
+        event == BLOCK ? get_status : get_tid,
+        { BPF_JMP32 | BPF_JNE | BPF_K, 0, 0, 9, event == BLOCK ? 0 : tid },
 
-        // Increment counter[0] if found.
-        { BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0 },
-        { BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, counter },
+        // Increment the event's own counter if found.
+        { BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, event },
+        { BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map },
         { 0, 0, 0, 0, 0 },
         { BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0 },
         { BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4 },
@@ -73,9 +94,17 @@ static int attach(int prog, const char *name)
     return syscall(SYS_bpf, BPF_RAW_TRACEPOINT_OPEN, &attr, sizeof(attr));
 }
 
-static uint64_t sample(int counter)
+static int watch(int map, enum event event, unsigned arg, int match, pid_t tid)
 {
-    uint32_t key = 0;
+    int prog = load_counter(map, event, arg, match, tid);
+    int link = attach(prog, events[event].name);
+    if (link < 0) err(1, "BPF_RAW_TRACEPOINT_OPEN %s", events[event].name);
+    close(prog);
+    return link;
+}
+
+static uint64_t sample(int counter, uint32_t key)
+{
     uint64_t value;
     union bpf_attr attr = {
         .map_fd = counter, .key = (uintptr_t)&key, .value = (uintptr_t)&value,
@@ -85,12 +114,133 @@ static uint64_t sample(int counter)
     return value;
 }
 
+static void expect(int map, enum event event, uint64_t expected)
+{
+    uint64_t value = sample(map, event);
+    if (value != expected)
+        errx(1, "raw_tp/%s: expected %" PRIu64 ", got %" PRIu64,
+             events[event].name, expected, value);
+}
+
+static void check_bounds(int map)
+{
+    for (unsigned i = 0; i < EVENT_COUNT; i++) {
+        int bad = load_counter(map, i, events[i].nargs, 0, gettid());
+        if (attach(bad, events[i].name) >= 0)
+            errx(1, "%s accepted args[%u]", events[i].name, events[i].nargs);
+        if (errno != EINVAL) err(1, "expected EINVAL for %s", events[i].name);
+        close(bad);
+    }
+    int prog = load_counter(map, ENTER, 1, SYS_write, gettid());
+    if (attach(prog, "sched_switch") >= 0) errx(1, "unexpectedly attached to sched_switch");
+    if (errno != ENOENT) err(1, "expected ENOENT for sched_switch");
+    close(prog);
+    puts("raw_tp: rejected out-of-bounds arguments on all events and unknown sched_switch");
+}
+
 static void check_write(int sink, int counter, uint64_t expected)
 {
     if (syscall(SYS_write, sink, "x", 1) != 1) err(1, "write /dev/null");
-    uint64_t actual = sample(counter);
-    if (actual != expected)
-        errx(1, "raw_tp/sys_enter: expected %" PRIu64 ", got %" PRIu64, expected, actual);
+    expect(counter, ENTER, expected);
+}
+
+static void bad_write(void)
+{
+    if (syscall(SYS_write, -1, "x", 1) != -1 || errno != EBADF) errx(1, "expected EBADF");
+}
+
+static void check_syscalls(int counter, int map)
+{
+    int sink = open("/dev/null", O_RDWR);
+    if (sink < 0) err(1, "open /dev/null");
+    uint64_t start = sample(counter, ENTER);
+    check_write(sink, counter, start);
+    int enter = watch(counter, ENTER, 1, SYS_write, gettid());
+    int leave = watch(map, LEAVE, 1, -EBADF, gettid());
+
+    // No logging until we close the link: it could itself call write(2).
+    check_write(sink, counter, start + 1);
+    char byte;
+    if (syscall(SYS_read, sink, &byte, 1) != 0) err(1, "read /dev/null");
+    expect(counter, ENTER, start + 1);
+    expect(map, LEAVE, 0);
+    bad_write();
+    expect(counter, ENTER, start + 2);
+    expect(map, LEAVE, 1);
+
+    // Closing one link must not disable the other.
+    if (close(enter) < 0) err(1, "close sys_enter");
+    check_write(sink, counter, start + 2);
+    bad_write();
+    expect(counter, ENTER, start + 2);
+    expect(map, LEAVE, 2);
+    if (close(leave) < 0) err(1, "close sys_exit");
+    bad_write();
+    expect(map, LEAVE, 2);
+    close(sink);
+    puts("raw_tp/sys_enter + sys_exit: counted write attempts and -EBADF returns independently");
+}
+
+static void check_process(int map)
+{
+    // Let the parent install both TID filters before the child calls exec.
+    int gate[2];
+    if (pipe(gate) < 0) err(1, "pipe");
+    pid_t child = fork();
+    if (child < 0) err(1, "fork");
+    if (!child) {
+        char byte;
+        close(gate[1]);
+        if (read(gate[0], &byte, 1) != 1) _exit(126);
+        close(gate[0]);
+        execl("/bin/true", "true", (char *)NULL);
+        _exit(127);
+    }
+    close(gate[0]);
+    int exec_link = watch(map, EXEC, 1, child, child); // old_pid
+    int exit_link = watch(map, EXIT, 1, 1, child);     // group_dead
+    if (write(gate[1], "x", 1) != 1) err(1, "release child");
+    close(gate[1]);
+    int status;
+    if (waitpid(child, &status, 0) < 0) err(1, "waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) errx(1, "child failed: %d", status);
+    close(exec_link);
+    close(exit_link);
+    expect(map, EXEC, 1);
+    expect(map, EXIT, 1);
+    puts("raw_tp/sched_process_exec + sched_process_exit: matched child old_pid and group_dead");
+}
+
+static void check_listen(int map)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) err(1, "socket");
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) err(1, "bind");
+    int link = watch(map, LISTEN, 2, TCP_LISTEN, gettid());
+    if (listen(fd, 1) < 0) err(1, "listen");
+    expect(map, LISTEN, 1);
+    close(fd);
+    close(link);
+    expect(map, LISTEN, 1);
+    puts("raw_tp/inet_sock_set_state: matched TCP_LISTEN on loopback");
+}
+
+static void check_block(int map)
+{
+    // Use a direct read of the guest's read-only Alpine disk even on warm caches.
+    _Alignas(4096) static char buf[4096];
+    int fd = open("/dev/wda", O_RDONLY | O_DIRECT);
+    if (fd < 0) err(1, "open /dev/wda");
+    int link = watch(map, BLOCK, 2, sizeof(buf), 0);
+    if (pread(fd, buf, sizeof(buf), 0) != sizeof(buf)) err(1, "direct read");
+    if (close(link) < 0) err(1, "close block_rq_complete");
+    uint64_t n = sample(map, BLOCK);
+    if (!n) errx(1, "no successful 4 KiB block completions");
+    if (pread(fd, buf, sizeof(buf), 0) != sizeof(buf)) err(1, "second direct read");
+    expect(map, BLOCK, n);
+    close(fd);
+    puts("raw_tp/block_rq_complete: observed successful 4 KiB direct I/O, detached");
 }
 
 int check_raw_tp(int counter)
@@ -100,36 +250,19 @@ int check_raw_tp(int counter)
     expect_load_rejected(BPF_PROG_TYPE_TRACEPOINT, 0);
     puts("BPF_PROG_LOAD: rejected sleepable raw_tp, writable raw_tp and regular tracepoint");
 
-    // The name and argument count become known at attach time.
-    int bad = load_counter(counter, 16);
-    if (attach(bad, "sys_enter") >= 0) errx(1, "sys_enter accepted args[2]");
-    if (errno != EINVAL) err(1, "expected EINVAL for args[2]");
-    close(bad);
-
-    int prog = load_counter(counter, 8);
-    if (attach(prog, "sys_exit") >= 0) errx(1, "unexpectedly attached to sys_exit");
-    if (errno != ENOENT) err(1, "expected ENOENT for sys_exit");
-
-    int sink = open("/dev/null", O_RDWR);
-    if (sink < 0) err(1, "open /dev/null");
-    uint64_t start = sample(counter);
-    check_write(sink, counter, start);
-    int link = attach(prog, "sys_enter");
-    if (link < 0) err(1, "BPF_RAW_TRACEPOINT_OPEN sys_enter");
-    close(prog);
-
-    // No logging until we close the link: it could itself call write(2).
-    check_write(sink, counter, start + 1);
-    char byte;
-    if (syscall(SYS_read, sink, &byte, 1) != 0) err(1, "read /dev/null");
-    if (sample(counter) != start + 1) errx(1, "read changed write count");
-
-    // sys_enter must also see attempts that fail before reaching the VFS.
-    if (syscall(SYS_write, -1, "x", 1) != -1 || errno != EBADF) errx(1, "expected EBADF");
-    if (sample(counter) != start + 2) errx(1, "failed write was not counted");
-    if (close(link) < 0) err(1, "close raw_tp link");
-    check_write(sink, counter, start + 2);
-    close(sink);
-    puts("raw_tp/sys_enter: counted successful and failed writes while attached, rejected sys_exit and args[2]");
+    union bpf_attr attr = {
+        .map_type = BPF_MAP_TYPE_ARRAY,
+        .key_size = sizeof(uint32_t),
+        .value_size = sizeof(uint64_t),
+        .max_entries = EVENT_COUNT,
+    };
+    int map = syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+    if (map < 0) err(1, "create raw tracepoint counters");
+    check_bounds(map);
+    check_syscalls(counter, map);
+    check_process(map);
+    check_listen(map);
+    check_block(map);
+    close(map);
     return 0;
 }

@@ -26,6 +26,10 @@ next=$patch.new
 while IFS= read -r name; do
   cat "kernel/patches/$name" >> "$next"
 done < kernel/patches/series
+# Keep the editable probe list in C, but apply and reverse it with the series.
+# git diff --no-index returns 1 when the files differ.
+git diff --no-index --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ \
+  /dev/null kernel/bpf/wasm_raw_tp.c >> "$next" || [[ $? == 1 ]]
 if [[ -s $patch ]] && ! cmp -s "$patch" "$next"; then
   # Changing branches can also *remove* patches from the series.
   if ! git -C "$tree" apply --check "$patch" 2>/dev/null; then
