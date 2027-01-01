@@ -11,6 +11,7 @@
 
 int check_connect4(int counter);
 int check_raw_tp(int counter);
+int check_kprobe_multi(void);
 
 static int create_map(void)
 {
@@ -86,13 +87,16 @@ static int access_value(int fd, const char *input)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "kprobe-multi"))
+        return check_kprobe_multi();
+
     int pin = argc == 3 && !strcmp(argv[1], "pin");
     int read_map = argc == 3 && !strcmp(argv[1], "read");
     int write_map = argc == 4 && !strcmp(argv[1], "write");
     int connect4 = argc == 3 && !strcmp(argv[1], "connect4");
     int raw_tp = argc == 3 && !strcmp(argv[1], "raw-tp");
     if (argc != 1 && !pin && !read_map && !write_map && !connect4 && !raw_tp) {
-        fputs("usage: bpf-check [pin PATH | read PATH | write PATH VALUE | connect4 PATH | raw-tp PATH]\n", stderr);
+        fputs("usage: bpf-check [pin PATH | read PATH | write PATH VALUE | connect4 PATH | raw-tp PATH | kprobe-multi]\n", stderr);
         return 2;
     }
 

@@ -1,0 +1,71 @@
+Subject: [PATCH] wasm: allow kprobe.multi links to instrumented functions
+
+Expose a restricted KPROBE program type and the existing kprobe.multi
+link API. These links use static tracepoints, so their final program
+and link references need the same grace period as raw tracepoint links.
+
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+--- a/arch/wasm/Kconfig
++++ b/arch/wasm/Kconfig
+@@ -19,2 +19,9 @@ config WASM_BPF_RAW_TRACEPOINTS
+
++config WASM_BPF_KPROBE_MULTI
++	bool "BPF kprobe.multi links for instrumented Wasm functions"
++	depends on WASM_BPF_RAW_TRACEPOINTS && !BPF_EVENTS
++	help
++	  Accept explicit function names for entry or return probes using
++	  the built-in Wasm wrappers and a read-only arm64 register subset.
++
+ #
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -37,5 +37,7 @@
+ #endif
+-#ifdef CONFIG_BPF_EVENTS
++#if defined(CONFIG_BPF_EVENTS) || defined(CONFIG_WASM_BPF_KPROBE_MULTI)
+ BPF_PROG_TYPE(BPF_PROG_TYPE_KPROBE, kprobe,
+-	      bpf_user_pt_regs_t, struct pt_regs)
++	      bpf_user_pt_regs_t, struct pt_regs)
++#endif
++#ifdef CONFIG_BPF_EVENTS
+ BPF_PROG_TYPE(BPF_PROG_TYPE_TRACEPOINT, tracepoint,
+diff --git a/include/linux/trace_events.h b/include/linux/trace_events.h
+--- a/include/linux/trace_events.h
++++ b/include/linux/trace_events.h
+@@ -849,7 +849,11 @@ static inline int bpf_get_perf_event_info(const struct perf_event *event,
+ }
++#ifdef CONFIG_WASM_BPF_KPROBE_MULTI
++int bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *prog);
++#else
+ static inline int
+ bpf_kprobe_multi_link_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+ {
+-	return -EOPNOTSUPP;
++	return -EOPNOTSUPP;
+ }
++#endif
+ static inline int
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -2964,3 +2964,8 @@ static int bpf_prog_load(union bpf_attr *attr, bpfptr_t uattr, struct bpf_log_attr *attr_log)
+
+-	bpf_prog_load_fixup_attach_type(attr);
++	if (IS_ENABLED(CONFIG_WASM_BPF_KPROBE_MULTI) && type == BPF_PROG_TYPE_KPROBE &&
++	    (attr->expected_attach_type != BPF_TRACE_KPROBE_MULTI ||
++	     (attr->prog_flags & BPF_F_SLEEPABLE)))
++		return -EINVAL;
++
++	bpf_prog_load_fixup_attach_type(attr);
+
+@@ -3344,4 +3349,6 @@ static bool bpf_link_is_tracepoint(struct bpf_link *link)
+-	 */
+-	return link->type == BPF_LINK_TYPE_RAW_TRACEPOINT ||
+-	       (link->type == BPF_LINK_TYPE_TRACING && link->attach_type == BPF_TRACE_RAW_TP);
++	 */
++	return link->type == BPF_LINK_TYPE_RAW_TRACEPOINT ||
++	       (IS_ENABLED(CONFIG_WASM_BPF_KPROBE_MULTI) &&
++		link->type == BPF_LINK_TYPE_KPROBE_MULTI) ||
++	       (link->type == BPF_LINK_TYPE_TRACING && link->attach_type == BPF_TRACE_RAW_TP);
+ }

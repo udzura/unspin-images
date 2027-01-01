@@ -175,7 +175,7 @@ Alpine のプロンプトが出たら、ゲスト内で次を実行する。
 sudo /tmp/bpf-demo
 ```
 
-初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否して `43`、続いて `raw_tp/sys_enter` で `write(2)` を 2 回数えて `45` になる。残りの 5 種の raw tracepoint と 3 関数の入口・出口は一時 map で検証する。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
+初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否して `43`、続いて `raw_tp/sys_enter` で `write(2)` を 2 回数えて `45` になる。残りの 5 種の raw tracepoint と 3 関数の入口・出口は一時 map で検証する。3 関数には raw tracepoint と kprobe.multi の両方でアタッチする。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
 
 **Ctrl+]** で一時 VM を停止し、ホストに戻る。ゲスト内の変更は残らない。配布版と比較する場合は `./script/smoke --stock --console` で起動し、`sudo /tmp/bpf-check` を実行する。配布版には `/tmp/bpf-demo` を転送しない。
 
@@ -254,7 +254,32 @@ sudo umount /sys/fs/bpf
 - 無効な FD への write は `vfs_write` に到達しない。読み取り専用の FD への write は `vfs_write` に到達し、`-EBADF` を返す。
 - ループバックへの TCP 接続では、関数テーブルを介して呼ばれる `tcp_v4_connect` のアドレス長と戻り値 0 を検査する。リンクを閉じた後の再接続ではカウントが増えない。
 
-これは unkernel 固有の関数計装で、Linux の `BPF_PROG_TYPE_KPROBE`、BTF を使う `fentry/` や `fexit/`、任意の命令位置へのアタッチには対応していない。観測できるのは独立した Wasm 関数を経由する呼び出しに限られる。インライン展開された呼び出しは対象外。ポインタの参照先や実レジスタは読めない。
+この計装は unkernel 固有で、BTF を使う `fentry/` や `fexit/`、任意の命令位置へのアタッチには対応していない。観測できるのは独立した Wasm 関数を経由する呼び出しに限られる。インライン展開された呼び出しは対象外。ポインタの参照先や実レジスタは読めない。
+
+#### kprobe.multi / kretprobe.multi でまとめて監視する
+
+[限定互換パッチ](kernel/patches/0004-wasm-bpf-kprobe-multi.patch) は `CONFIG_WASM_BPF_KPROBE_MULTI=y` で上の 3 関数に対する `BPF_LINK_TYPE_KPROBE_MULTI` を有効にする。1 本のリンクに 1〜3 個の異なる関数名を指定できる。入口と戻りを両方観測する場合はリンクを 2 本作る。戻り側は関数を抜ける時点で有効なリンクに通知するため、入口と戻りの対応付けは行わない。
+
+- `BPF_PROG_LOAD` に `BPF_PROG_TYPE_KPROBE` と `expected_attach_type = BPF_TRACE_KPROBE_MULTI` を指定する。
+- `BPF_LINK_CREATE` には `attach_type = BPF_TRACE_KPROBE_MULTI`、`target_fd = 0`、`flags = 0` を指定する。`kprobe_multi.syms` は関数名へのポインタの配列、`cnt` はその要素数。`kprobe_multi.flags` は入口なら 0、戻りなら `BPF_F_KPROBE_MULTI_RETURN`。
+- `kprobe_multi.cookies` に関数名と同じ順で 64 ビット値を渡すと、プログラム内の `bpf_get_attach_cookie(ctx)` で対象を識別できる。省略時は 0。他の helper は raw tracepoint と共通。
+- 最後のリンク参照を閉じると、そのリンクに登録した全関数が解除される。`BPF_LINK_DETACH` は未対応。
+
+libbpf 1.5.1 でも、Clang でコンパイルした `SEC("kprobe.multi")` と `SEC("kretprobe.multi")` をロードし、関数名を明示して動作を確認した。次はロード済みの入口プログラム `prog` を 2 関数にアタッチする例。戻り用のプログラムには `opts.retprobe = true` を指定する。
+
+```c
+const char *syms[] = { "vfs_read", "vfs_write" };
+__u64 cookies[] = { 1, 2 };
+LIBBPF_OPTS(bpf_kprobe_multi_opts, opts,
+    .syms = syms, .cnt = 2, .cookies = cookies);
+struct bpf_link *link = bpf_program__attach_kprobe_multi_opts(prog, NULL, &opts);
+```
+
+arm64 の `PT_REGS_PARMn(ctx)` と `PT_REGS_RC(ctx)` に対応する位置にラッパーの値を並べる。読み取れるのは 8 バイト境界の 64 ビット値だけ。入口は `vfs_read` と `vfs_write` が x0〜x3、`tcp_v4_connect` が x0〜x2。戻りは全関数で x0 のみ。例えば x3 を読むプログラムに `tcp_v4_connect` を含めると、リンク全体の作成に失敗する。
+
+通常の `kprobe/`、アドレス指定、ワイルドカード展開、session、sleepable プログラムには対応していない。リンク情報のアドレスは 0 を返す。対象を増やすときは下記の関数計装を追加する。関数名、入口・出口、引数の数は `WASM_FUNCTIONS` から自動的に反映される。
+
+`./script/smoke` またはゲスト内の `sudo /tmp/bpf-check kprobe-multi` で [検査プログラム](test/kprobe_multi.c) を実行する。3 関数の引数と符号付き戻り値、64 ビット cookie、リンクの複製と解除、未対応のロードやアタッチの拒否を確認する。
 
 #### ビルド時の変換
 
@@ -294,10 +319,10 @@ limactl stop unspin-images
 - `dist/vmlinux32.wasm` を計装してから、配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-6 種の raw tracepoint、3 関数の計装と I/O ドライバを含む Wasm は 12,270,791 バイト。関数計装を追加する前から 3,007 バイト増えた。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
+6 種の raw tracepoint、3 関数の計装、kprobe.multi と I/O ドライバを含む Wasm は 12,273,062 バイト。kprobe.multi を追加する前の 12,270,791 バイトから 2,271 バイト増えた。同じ環境で再ビルドし、SHA-256 の一致を確認した。
 
 ```text
-997f137b808f806540a12d5dbf186d30bd36090f52acdea3403f086e1f6973ac  unkernel.wasm
+f61ca263fa1a6dcff0965d46dc858355d1b06f5b53c9db5db572ae9c2c7cf72b  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）

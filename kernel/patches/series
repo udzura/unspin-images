@@ -1,3 +1,4 @@
 0001-wasm-static-tracepoints.patch
 0002-unspin-io.patch
 0003-wasm-bpf-raw-tracepoints.patch
+0004-wasm-bpf-kprobe-multi.patch
