@@ -385,6 +385,44 @@ RINGBUF_LIBBPF_CHECK=build/ringbuf-libbpf ./script/smoke
 
 タイムアウトを期待するケースは 250 ms、通知を期待するケースは上限 3 秒で検査する。ログの時間はゲスト内で poll を呼んでから戻るまでの経過時間で、親が待機状態を確認する時間も含む。
 
+### コマンドの読み書きを vfs-trace で追う
+
+[`vfs-trace`](examples/vfs-trace/trace.c) は指定したコマンドのメインスレッドが呼ぶ `vfs_read` と `vfs_write` を追跡する。ファイル位置、要求バイト数、実際の戻り値、ゲスト内の経過時間を標準エラーへ出力する。コマンドの標準出力と終了コードはそのまま使える。シグナルで終了した場合は 128 にシグナル番号を加えて返す。
+
+[カーネルをビルド](#macos-からビルドする) してから、ホストで次を実行する。`--vfs-trace` は既存のカーネルを使い、無改造の libbpf 1.5.1 を静的リンクしたトレーサーと検証用コマンドだけを追加ビルドする。
+
+```sh
+limactl start unspin-images
+./script/lima-build --vfs-trace
+limactl stop unspin-images
+./script/smoke --vfs-trace
+./script/smoke --vfs-trace --console
+```
+
+対話モードではゲスト内で次を実行する。指定したコマンドも root で動くので、信頼できるコマンドを使う。終了は **Ctrl+]**。
+
+```sh
+sudo /tmp/vfs-trace --preview -- dd if=/etc/alpine-release of=/tmp/copy bs=4 status=none
+```
+
+7 バイトのファイルを 4 バイトずつコピーすると、2 回目の read は 3 バイト、続く write の要求量も 3 バイトになる。最後の read は EOF で 0 を返す。
+
+```text
+vfs-trace tid=103 op=read pos=0 requested=4 result=4 duration_ns=296000 data="3.24"
+vfs-trace tid=103 op=write pos=0 requested=4 result=4 duration_ns=179000 data="3.24"
+vfs-trace tid=103 op=read pos=4 requested=4 result=3 duration_ns=43000 data=".4\x0a"
+vfs-trace tid=103 op=write pos=4 requested=3 result=3 duration_ns=52000 data=".4\x0a"
+vfs-trace tid=103 op=read pos=7 requested=4 result=0 duration_ns=36000
+vfs-trace received=5 dropped=0
+```
+
+- [BPF プログラム](examples/vfs-trace/trace.bpf.c) は `kprobe.multi` と `kretprobe.multi` の 2 本のリンクを使い、cookie で read と write を区別する。入口で `bpf_probe_read_kernel` により開始位置を読み、ユーザーバッファのアドレス、要求量、時刻とともに保存する。`pos=-` は位置の指定がないストリーム、`<fault>` は読み取り失敗を示す。
+- データは既定で取得しない。`--preview` を指定すると、関数が戻った時点で `bpf_probe_read_user` を使い、成功したバイト数と要求量の範囲で先頭 32 バイトまでを取得する。改行などは `\xNN` で表示する。バッファを他のスレッドが変更すると実際の書き込み内容と異なる場合がある。
+- 戻りごとに [イベント](examples/vfs-trace/trace.h) を 64 KiB の ringbuf に reserve / submit し、親プロセスが `ring_buffer__poll()` で受信する。終了時に未読分を回収する。`dropped` はリング満杯、呼び出しの入れ子、入口と戻りの cookie 不一致で記録できなかった件数。
+- 別スレッドや子孫プロセスは追跡しない。2 関数を通らない転送も対象外。例えば、この Alpine の BusyBox で `cat /etc/alpine-release` の標準出力をパイプに接続すると `sendfile` を使うため 0 件になる。
+
+[`./script/smoke --vfs-trace`](test/vfs_trace.rb) は [検証用コマンド](test/vfs-trace-workload.c) をプレビューの有無で 2 回実行する。短い read、EOF、書き込み失敗（`-EBADF`）、パイプのバイナリデータ、子孫プロセスの除外と終了コードを検査し、さらに実際の `dd` の出力とイベント列を照合する。
+
 ## macOS からビルドする
 
 Linux のソースツリーはファイル名の大文字小文字を区別する必要があるため、Lima の Ubuntu VM 内に置く。ホスト側では Lima、Git、Node.js 26 と配布版のイメージを使用する。初回は次の手順で専用 VM を作成する。

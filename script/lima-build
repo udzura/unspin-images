@@ -8,6 +8,13 @@ run_in_builder() {
 }
 limactl shell --workdir=/tmp "$vm" bash -c 'mkdir -p ~/unspin-images'
 COPYFILE_DISABLE=1 tar --format=ustar -cf - kernel script test | run_in_builder 'tar -xf -'
+if [[ ${1:-} == --vfs-trace ]]; then
+  COPYFILE_DISABLE=1 tar --format=ustar -cf - examples/vfs-trace | run_in_builder 'tar -xf -'
+  run_in_builder 'script/build-ringbuf-libbpf vfs-trace'
+  mkdir -p dist
+  run_in_builder 'tar -C dist -cf - vfs-trace vfs-trace-workload' | tar -xf - -C dist
+  exit 0
+fi
 if [[ ${1:-} == --setup ]]; then
   run_in_builder 'script/linux-deps'
 fi

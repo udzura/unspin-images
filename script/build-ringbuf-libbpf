@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optional guest test. Use stock Alpine/aarch64 archives and the builder's
+# Optional guest test and tracer. Use stock Alpine/aarch64 archives and the builder's
 # compiler runtime for the outlined AArch64 atomics used by libbpf.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,8 +23,26 @@ mkdir -p "$dir" dist
   unpack zlib-static-1.4-r0 7b229b84708116c36942e9df6674d3cf5bef4380f678022e62d58ca8813dd362
   unpack zstd-static-1.6.0-r1 9d4bb0eadc203fad403f2f0c7f017328aca9c22bfabed78fb49f0274993ca8b8
 )
-clang-22 -target bpfel -O2 -g -Wall -Wextra -Werror -I"$dir/usr/include" \
-  -I"/usr/include/$(gcc -dumpmachine)" -c test/ringbuf.bpf.c -o "$dir/ringbuf.bpf.o"
-"$zig" cc -std=gnu23 --embed-dir="$dir" -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s \
-  -I"$dir/usr/include" test/ringbuf_libbpf.c -L"$dir/usr/lib" \
-  -lbpf -lz -lelf -lzstd "$(gcc -print-libgcc-file-name)" -o dist/ringbuf-libbpf
+case ${1:-ringbuf-libbpf} in
+  ringbuf-libbpf)
+    name=ringbuf-libbpf
+    bpf=test/ringbuf.bpf.c
+    obj=ringbuf.bpf.o
+    loader=test/ringbuf_libbpf.c
+    ;;
+  vfs-trace)
+    name=vfs-trace
+    bpf=examples/vfs-trace/trace.bpf.c
+    obj=vfs-trace.bpf.o
+    loader=examples/vfs-trace/trace.c
+    ;;
+  *) echo "usage: $0 [ringbuf-libbpf | vfs-trace]" >&2; exit 2 ;;
+esac
+guest_cc=("$zig" cc -target aarch64-linux-musl -mcpu=generic -static -Wall -Wextra -Werror -Os -s)
+clang-22 -target bpfel -D__TARGET_ARCH_arm64 -O2 -g -Wall -Wextra -Werror -I"$dir/usr/include" \
+  -I"/usr/include/$(gcc -dumpmachine)" -c "$bpf" -o "$dir/$obj"
+"${guest_cc[@]}" -std=gnu23 --embed-dir="$dir" -I"$dir/usr/include" "$loader" \
+  -L"$dir/usr/lib" -lbpf -lz -lelf -lzstd "$(gcc -print-libgcc-file-name)" -o "dist/$name"
+if [[ $name == vfs-trace ]]; then
+  "${guest_cc[@]}" test/vfs-trace-workload.c -o dist/vfs-trace-workload
+fi

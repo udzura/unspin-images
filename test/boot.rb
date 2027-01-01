@@ -88,6 +88,7 @@ end
 binary, wasm, alpine, variant, mode = ARGV
 stock = variant == "stock"
 io = variant == "io"
+vfs_trace = variant == "vfs-trace"
 interactive = mode == "console"
 require_relative "console" if interactive
 log = interactive ? STDERR : File.expand_path("build/#{variant}.log")
@@ -129,6 +130,10 @@ Dir.mktmpdir("verify-", "build") do |dir|
       upload(vm, "dist/bpf-check", "/tmp/bpf-check")
       upload(vm, "test/bpf-demo", "/tmp/bpf-demo") unless stock
     end
+    if vfs_trace
+      upload(vm, "dist/vfs-trace", "/tmp/vfs-trace")
+      upload(vm, "dist/vfs-trace-workload", "/tmp/vfs-trace-workload") unless interactive
+    end
     if interactive
       guest_console(host, variant: variant)
       next
@@ -155,6 +160,10 @@ Dir.mktmpdir("verify-", "build") do |dir|
     if !stock && (path = ENV["RINGBUF_LIBBPF_CHECK"])
       upload(vm, path, "/tmp/ringbuf-libbpf")
       check(vm.exec("/tmp/ringbuf-libbpf", user: "0"))
+    end
+    if vfs_trace
+      require_relative "vfs_trace"
+      check_vfs_trace(vm)
     end
   end
 ensure
