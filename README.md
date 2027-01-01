@@ -175,11 +175,11 @@ Alpine のプロンプトが出たら、ゲスト内で次を実行する。
 sudo /tmp/bpf-demo
 ```
 
-初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否すると、カウンターは `43` になる。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
+初期値が `0` の map に `42` を書き込む。対象ポートへの接続を 1 回拒否して `43`、続いて `raw_tp/sys_enter` で `write(2)` を 2 回数えて `45` になる。繰り返し実行でき、毎回デモが作った pin と子 cgroup だけを削除する。bpffs はデモ自身がマウントした場合に限りアンマウントする。
 
 **Ctrl+]** で一時 VM を停止し、ホストに戻る。ゲスト内の変更は残らない。配布版と比較する場合は `./script/smoke --stock --console` で起動し、`sudo /tmp/bpf-check` を実行する。配布版には `/tmp/bpf-demo` を転送しない。
 
-### ゲストで map を共有し、接続拒否を数える
+### ゲストで map を共有し、接続拒否と write を数える
 
 手順を個別に試すには、eBPF 版のゲスト内で bpffs をマウントし、`pin` で新しい map にパスを付ける。`read` と `write` は毎回 `BPF_OBJ_GET` で開き直し、キー 0 の符号なし 64 ビット値を読み書きする。引数なしの `/tmp/bpf-check` は従来どおり map の作成とクローズだけを確認する。
 
@@ -191,6 +191,8 @@ sudo /tmp/bpf-check write /sys/fs/bpf/count 42
 sudo /tmp/bpf-check read /sys/fs/bpf/count      # 42
 sudo /tmp/bpf-check connect4 /sys/fs/bpf/count
 sudo /tmp/bpf-check read /sys/fs/bpf/count      # 43
+sudo /tmp/bpf-check raw-tp /sys/fs/bpf/count
+sudo /tmp/bpf-check read /sys/fs/bpf/count      # 45
 sudo rm /sys/fs/bpf/count
 sudo umount /sys/fs/bpf
 ```
@@ -206,6 +208,22 @@ sudo umount /sys/fs/bpf
 ポート番号は実行時に決まる。終了時に子 cgroup は削除される。ホストや他のゲストプロセスの通信には作用しない。
 
 同じパスへの再登録は失敗し、既存の値は残る。pin を削除すると、そのパスでは取得できなくなる。
+
+### raw_tp/sys_enter の動作確認
+
+[raw-tp](test/raw_tp.c) は `BPF_PROG_TYPE_RAW_TRACEPOINT` のプログラムをロードし、`BPF_RAW_TRACEPOINT_OPEN` に `sys_enter` を指定して実際のシステムコールを観測する。ゲスト全体で発火するため、`bpf_get_current_pid_tgid()` の下位 32 ビットで検査スレッドに絞り、`args[1]` が `__NR_write` のときだけ map のキー 0 を 1 増やす。
+
+| 検査スレッドの操作 | カウンターの増分 |
+| --- | ---: |
+| アタッチ前に `/dev/null` へ write | 0 |
+| アタッチ後にプログラム FD を閉じ、同じ write を実行 | +1 |
+| `/dev/null` から read | 0 |
+| 無効な FD へ write して `EBADF` | +1 |
+| リンク FD を閉じてから `/dev/null` へ write | 0 |
+
+入口で数えるため、失敗した write も含む。ロード時には sleepable な raw tracepoint、書き込み可能な raw tracepoint、通常の tracepoint が `EINVAL` で拒否されることを検査する。アタッチ時には対象外の `sys_exit` が `ENOENT`、3 番目の引数 `args[2]` を読むプログラムが `EINVAL` となることも検査する。
+
+[カーネルパッチ](kernel/patches/0003-wasm-bpf-sys-enter.patch) は `CONFIG_WASM_BPF_SYS_ENTER=y` で `sys_enter` だけを公開する。コンテキストは読み取り専用で、`args[0]` は `struct pt_regs *`、`args[1]` はシステムコール番号。sleepable プログラム、レジスタの参照先を読む helper、通常の `tracepoint/` は未対応。利用できる helper は `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem`、`bpf_get_current_pid_tgid`、`bpf_get_current_uid_gid`、`bpf_ktime_get_ns`。
 
 ## macOS からビルドする
 
@@ -230,17 +248,17 @@ limactl stop unspin-images
 
 ## カーネルと成果物
 
-- [追加パッチの一覧](kernel/patches/series) は上流パッチの適用後、ビルド ID の計算前に適用する。`CONFIG_WASM_STATIC_TRACEPOINTS=y` が `TRACEPOINTS` を選択し、カーネル内の C コールバックを有効にする。ftrace、perf、BPF の tracepoint アタッチは使わない。
+- [追加パッチの一覧](kernel/patches/series) は上流パッチの適用後、ビルド ID の計算前に適用する。`CONFIG_WASM_STATIC_TRACEPOINTS=y` が `TRACEPOINTS` を選択し、カーネル内の C コールバックを有効にする。`raw_tp/sys_enter` はこのコールバックと既存の BPF リンク管理を使う。ftrace、perf は使わず、ビルド時に `CONFIG_BPF_EVENTS` が無効なことを検査する。
 - `script/prepare-linux` は前回適用したパッチ列を `build/unspin-linux.patch` に保存する。再ビルドでは同じ変更を重ねず、パッチ列が変わったときは前回分を戻してから適用する。
 - [unkernel の固定リビジョン](https://github.com/pithings/unkernel/tree/8c60aa603a3e57e385b2abc7217702faf9a6cf81) の Linux 7.3.8 とパッチ一式を使用する。上流の `kw_defconfig` に [kernel/ebpf.config](kernel/ebpf.config) を重ね、ビルド後にも全項目が反映されたことを検査する。非特権ユーザーの BPF はデフォルトで無効にする。
 - Ubuntu の LLVM 22 を使い、上流のパッチを当てた LLD を単独でビルドする。kwemu は Zig 0.16.0 でコンパイルし、上流の `kernel/build.sh kernel` で Wasm を生成する。
 - `dist/vmlinux32.wasm` に配布版の initramfs、起動引数、データディスクのひな形を上流の bundler で組み込む。元のカーネルにだけ適用できる SMP 差分は除外する。kwemu ABI、ホストからのインポート、再利用した各セクションを照合する。
 - 成果物は `dist/unkernel.wasm`、`dist/kernel.config`、`dist/bpf-check`、`dist/io-check` と検証用の `dist/SHA256SUMS`。ソース取得先の `build/` と生成物の `dist/` は Git 管理外。
 
-Tracepoint と I/O ドライバを含む Wasm は 12,264,595 バイト。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
+`raw_tp/sys_enter` と I/O ドライバを含む Wasm は 12,267,090 バイト（追加前から 2,495 バイト増）。同じビルド環境で 2 回生成し、SHA-256 の一致を確認した。
 
 ```text
-fcb919e4567564b35c016ff2cd1c6e4977042059a073a814e6f672d508a0daf3  unkernel.wasm
+f5321e5f6d9a799576388520c86029c08bcfc26079aadb7c01c3561fe559a16d  unkernel.wasm
 ```
 
 ## 旧 eBPF 版の起動確認の記録（2026-12-24）
