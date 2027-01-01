@@ -152,6 +152,10 @@ Dir.mktmpdir("verify-", "build") do |dir|
     SH
     check(result, stock ? 38 : 0) # ENOSYS on stock
     check(vm.exec("/tmp/bpf-demo", user: "0")) unless stock
+    if !stock && (path = ENV["RINGBUF_LIBBPF_CHECK"])
+      upload(vm, path, "/tmp/ringbuf-libbpf")
+      check(vm.exec("/tmp/ringbuf-libbpf", user: "0"))
+    end
   end
 ensure
   host&.close
