@@ -2,6 +2,7 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <err.h>
+#include <errno.h>
 #include <stdio.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -37,11 +38,17 @@ static int receive_event(void *ctx, void *data, size_t size)
     return 0;
 }
 
-static void check_output(void)
+static struct bpf_object *load_object(void)
 {
     struct bpf_object *obj = bpf_object__open_mem(bpf_elf, sizeof(bpf_elf), NULL);
     if (!obj) err(1, "bpf_object__open_mem");
     if (bpf_object__load(obj)) err(1, "bpf_object__load");
+    return obj;
+}
+
+static void check_output(void)
+{
+    struct bpf_object *obj = load_object();
     struct bpf_program *prog = bpf_object__find_program_by_name(obj, "on_enter");
     int events = bpf_object__find_map_fd_by_name(obj, "events");
     int target = bpf_object__find_map_fd_by_name(obj, "target_tid");
@@ -86,6 +93,99 @@ static void check_output(void)
            "(%zu bytes), verified wraparound, filtering and detach\n", rx.received, tid, bytes);
 }
 
+static int receive_sequence(void *ctx, void *data, size_t size)
+{
+    struct receiver *rx = ctx;
+    const struct sequence_event *event = data;
+    if (size != sizeof(*event) || event->pid_tgid != rx->pid_tgid || event->seq != rx->received)
+        errx(1, "missing or corrupt ringbuf event %u", rx->received);
+    rx->received++;
+    return 0;
+}
+
+// No other thread produces or consumes while the BPF program samples the ring.
+static struct ring_stats check_query(int fd, struct ring *ring, size_t consumer, size_t producer)
+{
+    __u32 key = 0;
+    struct ring_stats s;
+    if (syscall(SYS_getppid) < 0 || bpf_map_lookup_elem(fd, &key, &s))
+        err(1, "read ringbuf query results");
+    if (s.size != 4096 || s.consumer != consumer || s.producer != producer ||
+        s.available != producer - consumer || s.overwrite ||
+        s.size != ring__size(ring) || s.available != ring__avail_data_size(ring) ||
+        s.consumer != ring__consumer_pos(ring) || s.producer != ring__producer_pos(ring))
+        errx(1, "ringbuf query: size %llu, available %llu, positions %llu/%llu, expected %zu/%zu",
+             s.size, s.available, s.consumer, s.producer, consumer, producer);
+    return s;
+}
+
+static void check_reserve(void)
+{
+    // Load a fresh object so the ring starts at offset zero.
+    struct bpf_object *obj = load_object();
+    struct bpf_program *prog = bpf_object__find_program_by_name(obj, "on_reserve");
+    int events = bpf_object__find_map_fd_by_name(obj, "events");
+    int target = bpf_object__find_map_fd_by_name(obj, "target_tid");
+    int stats = bpf_object__find_map_fd_by_name(obj, "stats");
+    if (!prog || events < 0 || target < 0 || stats < 0) errx(1, "missing reserve program or map");
+
+    __u32 key = 0, tid = syscall(SYS_gettid);
+    struct receiver rx = { .pid_tgid = ((__u64)getpid() << 32) | tid };
+    struct ring_buffer *rb = ring_buffer__new(events, receive_sequence, &rx, NULL);
+    if (!rb) err(1, "ring_buffer__new");
+    struct ring *ring = ring_buffer__ring(rb, 0);
+    if (!ring) err(1, "ring_buffer__ring");
+    struct bpf_link *link = bpf_program__attach(prog);
+    if (!link) err(1, "attach reserve program");
+    if (bpf_map_update_elem(target, &key, &tid, BPF_ANY)) err(1, "set target_tid");
+
+    enum { RECORD = BPF_RINGBUF_HDR_SZ + sizeof(struct sequence_event),
+           COUNT = (4096 - 1) / RECORD, FULL = COUNT * RECORD };
+    check_query(stats, ring, 0, 0);
+    for (int i = 0; i < COUNT; i++) syscall(SYS_getpid);
+    struct ring_stats s = check_query(stats, ring, 0, FULL);
+    if (s.sent != COUNT || s.reserve_failed) errx(1, "ring filled too early");
+
+    syscall(SYS_getpid); // reserve must return NULL.
+    syscall(SYS_getuid); // output must fail for the same record size.
+    s = check_query(stats, ring, 0, FULL);
+    if (s.sent != COUNT || s.reserve_failed != 1 || s.output_result != -EAGAIN)
+        errx(1, "full ring: sent %u, failed reserves %u, output %d",
+             s.sent, s.reserve_failed, s.output_result);
+
+    // Free one slot, then submit across the physical end without losing any unread sample.
+    if (ring_buffer__consume_n(rb, 1) != 1) errx(1, "expected one record");
+    check_query(stats, ring, RECORD, FULL);
+    syscall(SYS_getpid);
+    size_t end = FULL + RECORD;
+    s = check_query(stats, ring, RECORD, end);
+    if (s.sent != COUNT + 1 || s.reserve_failed != 1 ||
+        ring_buffer__consume(rb) != COUNT || rx.received != COUNT + 1)
+        errx(1, "failed to refill and drain ring in order");
+    check_query(stats, ring, end, end);
+
+    // A discard still occupies space until the reader advances past it.
+    syscall(SYS_gettid);
+    s = check_query(stats, ring, end, end + RECORD);
+    if (s.discarded != 1 || ring_buffer__consume(rb) != 0 || rx.received != COUNT + 1)
+        errx(1, "discarded record reached callback or failed to reserve");
+    end += RECORD;
+    check_query(stats, ring, end, end);
+
+    syscall(SYS_getuid);
+    s = check_query(stats, ring, end, end + RECORD);
+    if (s.output_result || s.sent != COUNT + 2 || ring_buffer__consume(rb) != 1 ||
+        rx.received != COUNT + 2)
+        errx(1, "output did not recover after drain");
+    end += RECORD;
+    check_query(stats, ring, end, end);
+    if (bpf_link__destroy(link)) err(1, "detach reserve program");
+    ring_buffer__free(rb);
+    bpf_object__close(obj);
+    printf("ringbuf: %d records (%d bytes), reserve NULL, output -EAGAIN, "
+           "refill, ordered wraparound, discard and query OK\n", COUNT, FULL);
+}
+
 int main(void)
 {
     size_t page = getpagesize();
@@ -108,5 +208,6 @@ int main(void)
                libbpf_version_string(), size);
     }
     check_output();
+    check_reserve();
     return 0;
 }
